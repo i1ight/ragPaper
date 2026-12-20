@@ -4,7 +4,7 @@ import hashlib
 import shutil
 from pathlib import Path
 
-import fitz
+import pymupdf
 import pytest
 
 from rag_paper.catalog import Catalog
@@ -44,7 +44,7 @@ def env(tmp_path, monkeypatch):
 
 
 def create(path, title="Catalog Integration Testing"):
-    with fitz.open() as d:
+    with pymupdf.open() as d:
         page = d.new_page()
         page.insert_text((40, 60), title, fontsize=19)
         page.insert_text(

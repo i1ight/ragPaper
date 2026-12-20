@@ -9,7 +9,7 @@ from dataclasses import asdict
 from pathlib import Path
 from functools import lru_cache
 
-import fitz
+import pymupdf
 
 from rag_paper.catalog import Catalog
 from rag_paper.indexer import find_skip_markers_for_file
@@ -78,7 +78,7 @@ HEADING = re.compile(
 
 def pages(library, paper_id):
     _, _, data = original(library, paper_id)
-    with fitz.open(stream=data, filetype="pdf") as doc:
+    with pymupdf.open(stream=data, filetype="pdf") as doc:
         return [p.get_text() for p in doc]
 
 
@@ -141,23 +141,20 @@ def read(
 
 def suggest(library, paper_id):
     from rag_paper.enrichment import (
-        _build_provider_clients,
+        provider_session,
         _lookup_work_with_fallback,
         target_from_document,
     )
-    from rag_paper.enrichment_cache import MetadataEnrichmentCache
 
     config = library.config
     if not config.metadata_enrichment.enabled:
         raise ValueError("Provider lookups disabled")
     pid, name, data = original(library, paper_id)
     meta = library.get(pid)["metadata"]
-    with fitz.open(stream=data, filetype="pdf") as doc:
+    with pymupdf.open(stream=data, filetype="pdf") as doc:
         first = doc[0].get_text()
     target = target_from_document(Path(name), meta, first)
-    clients = _build_provider_clients(config.metadata_enrichment)
-    cache = MetadataEnrichmentCache(config.metadata_cache_path)
-    try:
+    with provider_session(config) as (clients, cache):
         match, failed = _lookup_work_with_fallback(
             clients, config.metadata_enrichment, cache, target, meta, force=False, reverify=True
         )
@@ -167,7 +164,3 @@ def suggest(library, paper_id):
             provider_failed=failed,
             current_doi=meta.get("doi"),
         )
-    finally:
-        cache.close()
-        for client in clients.values():
-            client.close()

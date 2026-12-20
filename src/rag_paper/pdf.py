@@ -4,7 +4,7 @@ from pathlib import Path
 
 import re
 
-import fitz
+import pymupdf
 
 from rag_paper.models import PaperDocument
 from rag_paper.title_quality import is_trusted_title, pick_title_line
@@ -20,7 +20,7 @@ def extract_pdf_text(path: Path, extra_metadata: dict[str, object] | None = None
 
     metadata.update(source_path=str(path.resolve()), file_name=path.name)
     pages: list[str] = []
-    with fitz.open(path) as doc:
+    with pymupdf.open(path) as doc:
         if doc.metadata:
             pdf_title = doc.metadata.get("title")
             if pdf_title and not metadata.get("title") and is_trusted_title(pdf_title):
