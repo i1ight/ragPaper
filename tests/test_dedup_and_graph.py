@@ -72,6 +72,7 @@ def test_build_citation_graph_links_indexed_and_external_nodes(tmp_path: Path) -
         {
             "papers": [{"root_path": str(papers)}],
             "indexing": {"metadata_path": str(metadata_path)},
+            "data_dir": str(tmp_path / "data"),
             "citation_graph": {"path": str(graph_path), "mermaid_path": str(mermaid_path)},
         }
     )

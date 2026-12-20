@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
 from typing import Any
 
 import httpx
@@ -25,7 +26,10 @@ class OllamaEmbeddingProvider(EmbeddingProvider):
         self.timeout = timeout_seconds
 
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
-        embeddings: list[list[float]] = []
+        return list(self.iter_embeddings(texts))
+
+    def iter_embeddings(self, texts: list[str]) -> Iterator[list[float]]:
+        """Keep one HTTP client while publishing each completed vector."""
         with httpx.Client(timeout=self.timeout) as client:
             for text in texts:
                 response = client.post(
@@ -34,8 +38,7 @@ class OllamaEmbeddingProvider(EmbeddingProvider):
                 )
                 response.raise_for_status()
                 payload = response.json()
-                embeddings.append(payload["embedding"])
-        return embeddings
+                yield payload["embedding"]
 
 
 class OpenAICompatibleEmbeddingProvider(EmbeddingProvider):
@@ -67,12 +70,9 @@ def build_embedding_provider(config: AppConfig) -> EmbeddingProvider:
 
     api_key = os.getenv(config.embedding.openai.api_key_env)
     if not api_key:
-        raise RuntimeError(
-            f"Missing API key env var: {config.embedding.openai.api_key_env}"
-        )
+        raise RuntimeError(f"Missing API key env var: {config.embedding.openai.api_key_env}")
     return OpenAICompatibleEmbeddingProvider(
         base_url=config.embedding.openai.base_url,
         api_key=api_key,
         model=config.embedding.openai.model,
     )
-

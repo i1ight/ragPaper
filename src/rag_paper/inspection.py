@@ -1,15 +1,14 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import chromadb
-from chromadb.api.models.Collection import Collection
-
 from rag_paper.config import AppConfig
 from rag_paper.manifest import IndexManifest
+from rag_paper.store import close_chroma_client, open_chroma_collection
 from rag_paper.title_quality import best_title
 
 
@@ -22,6 +21,7 @@ class IndexedPaperSummary:
     year: int | str | None = None
     doi: str = ""
     chunk_count: int = 0
+    paper_id: str = ""
 
 
 @dataclass
@@ -49,11 +49,12 @@ class DeleteIndexedPapersSummary:
 class ChromaInspector:
     def __init__(self, config: AppConfig) -> None:
         self.config = config
-        self.client = chromadb.PersistentClient(path=str(config.chroma_dir))
-        self.collection: Collection = self.client.get_or_create_collection(
-            name=config.chroma.collection,
-            metadata={"hnsw:space": "cosine"},
+        self.client, self.collection = open_chroma_collection(
+            config.chroma_dir, config.chroma.collection
         )
+
+    def close(self) -> None:
+        close_chroma_client(self.client)
 
     def summarize(self, *, limit: int | None = None) -> IndexedLibrarySummary:
         payload = self.collection.get(include=["metadatas"])
@@ -124,6 +125,10 @@ class ChromaInspector:
                 self.collection.delete(ids=detail.chunk_ids)
                 deleted_chunks += len(detail.chunk_ids)
             manifest.remove(Path(detail.source_path))
+            from rag_paper.catalog import Catalog
+
+            with Catalog(self.config).db(True) as db:
+                db.execute("DELETE FROM files WHERE path=?", (detail.source_path,))
             deleted_papers += 1
             papers.append(
                 IndexedPaperSummary(
@@ -149,7 +154,8 @@ class ChromaInspector:
 
 
 def inspect_indexed_papers(config: AppConfig, *, limit: int | None = None) -> IndexedLibrarySummary:
-    return ChromaInspector(config).summarize(limit=limit)
+    with closing(ChromaInspector(config)) as inspector:
+        return inspector.summarize(limit=limit)
 
 
 def inspect_indexed_paper(
@@ -158,11 +164,13 @@ def inspect_indexed_paper(
     *,
     limit: int = 10,
 ) -> list[IndexedPaperDetail]:
-    return ChromaInspector(config).details(selector, limit=limit)
+    with closing(ChromaInspector(config)) as inspector:
+        return inspector.details(selector, limit=limit)
 
 
 def is_pdf_indexed(config: AppConfig, pdf_path: str | Path) -> bool:
-    return ChromaInspector(config).has_indexed_source(Path(pdf_path))
+    with closing(ChromaInspector(config)) as inspector:
+        return inspector.has_indexed_source(Path(pdf_path))
 
 
 def delete_indexed_papers(
@@ -171,14 +179,176 @@ def delete_indexed_papers(
     *,
     limit: int = 10,
 ) -> DeleteIndexedPapersSummary:
-    return ChromaInspector(config).delete(selector, limit=limit)
+    with closing(ChromaInspector(config)) as inspector:
+        return inspector.delete(selector, limit=limit)
 
 
 def delete_indexed_paper_details(
     config: AppConfig,
     details: list[IndexedPaperDetail],
 ) -> DeleteIndexedPapersSummary:
-    return ChromaInspector(config).delete_details(details)
+    with closing(ChromaInspector(config)) as inspector:
+        return inspector.delete_details(details)
+
+
+def paper_citations(
+    config: AppConfig,
+    selector: str,
+    *,
+    external_sample: int = 20,
+    incoming_limit: int = 50,
+) -> dict[str, Any] | None:
+    """Locally-resolved citation view for one paper.
+
+    Reads every indexed paper's merged metadata, builds DOI/OpenAlex -> local
+    paper maps, and returns the target paper's outgoing references (each marked
+    whether it is in the local library) plus the local papers that reference it
+    (incoming). Read-only; does not touch the citation-graph exports.
+    """
+    with closing(ChromaInspector(config)) as inspector:
+        payload = inspector.collection.get(include=["metadatas"])
+    groups = _group_chunks(payload)
+    papers = {
+        source_path: _merged_metadata([item["metadata"] for item in items])
+        for source_path, items in groups.items()
+    }
+    target = _select_target(papers, selector)
+    if target is None:
+        return None
+    return _resolve_citations(
+        papers, target, external_sample=external_sample, incoming_limit=incoming_limit
+    )
+
+
+def _select_target(papers: dict[str, dict[str, Any]], selector: str) -> str | None:
+    selector = selector.strip()
+    if not selector:
+        return None
+    for source_path, metadata in papers.items():
+        file_name = str(metadata.get("file_name") or Path(source_path).name)
+        title = str(metadata.get("title") or "")
+        doi = _norm_doi(metadata.get("doi"))
+        if _matches_selector(selector, source_path, file_name, title, doi):
+            return source_path
+    return None
+
+
+def _resolve_citations(
+    papers: dict[str, dict[str, Any]],
+    target_path: str,
+    *,
+    external_sample: int,
+    incoming_limit: int,
+) -> dict[str, Any]:
+    target = papers[target_path]
+    target_doi = _norm_doi(target.get("doi"))
+    target_openalex = _cit_str(target.get("openalex_id"))
+
+    doi_to_path: dict[str, str] = {}
+    openalex_to_path: dict[str, str] = {}
+    for source_path, metadata in papers.items():
+        for key, lookup in (
+            (_norm_doi(metadata.get("doi")), doi_to_path),
+            (_cit_str(metadata.get("openalex_id")), openalex_to_path),
+        ):
+            if not key:
+                continue
+            if key not in lookup:
+                lookup[key] = source_path
+            elif (
+                not metadata.get("paper_id")
+                or papers.get(lookup[key], {}).get("paper_id") != metadata["paper_id"]
+            ):
+                lookup[key] = ""  # Unresolved conflict, never select the last row by accident.
+    if not doi_to_path.get(target_doi):
+        target_doi = ""
+    if not openalex_to_path.get(target_openalex):
+        target_openalex = ""
+
+    referenced_dois = {_norm_doi(item) for item in _cit_str_list(target.get("referenced_dois"))}
+    referenced_works = set(_cit_str_list(target.get("referenced_work_ids")))
+
+    outgoing_local: list[dict[str, Any]] = []
+    seen_local: set[str] = set()
+    external: list[str] = []
+
+    for doi in sorted(referenced_dois):
+        local_path = doi_to_path.get(doi)
+        if local_path and local_path != target_path and local_path not in seen_local:
+            seen_local.add(local_path)
+            outgoing_local.append(_paper_view(local_path, papers[local_path]))
+        elif not local_path:
+            external.append(f"doi:{doi}")
+    for work in sorted(referenced_works):
+        local_path = openalex_to_path.get(work)
+        if local_path and local_path != target_path and local_path not in seen_local:
+            seen_local.add(local_path)
+            outgoing_local.append(_paper_view(local_path, papers[local_path]))
+        elif not local_path:
+            external.append(work)
+
+    incoming_all: list[dict[str, Any]] = []
+    for source_path, metadata in papers.items():
+        if source_path == target_path:
+            continue
+        their_dois = {_norm_doi(item) for item in _cit_str_list(metadata.get("referenced_dois"))}
+        their_works = set(_cit_str_list(metadata.get("referenced_work_ids")))
+        if (target_doi and target_doi in their_dois) or (
+            target_openalex and target_openalex in their_works
+        ):
+            incoming_all.append(_paper_view(source_path, metadata))
+    incoming_all.sort(
+        key=lambda view: (str(view.get("year") or ""), view.get("title") or ""),
+        reverse=True,
+    )
+
+    return {
+        "paper": {
+            **_paper_view(target_path, target),
+            "openalex_id": target_openalex,
+            "cited_by_count": target.get("cited_by_count"),
+        },
+        "outgoing": {
+            "local": outgoing_local,
+            "local_count": len(outgoing_local),
+            "external_count": len(external),
+            "external_sample": external[:external_sample],
+        },
+        "incoming": incoming_all[:incoming_limit],
+        "incoming_count": len(incoming_all),
+    }
+
+
+def _paper_view(source_path: str, metadata: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **({"paper_id": metadata["paper_id"]} if metadata.get("paper_id") else {}),
+        "file_name": str(metadata.get("file_name") or Path(source_path).name),
+        "title": _cit_str(metadata.get("title")),
+        "doi": _norm_doi(metadata.get("doi")),
+        "year": metadata.get("year"),
+    }
+
+
+def _cit_str(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _cit_str_list(value: Any) -> list[str]:
+    if isinstance(value, list):
+        return [item.strip() for item in value if isinstance(item, str) and item.strip()]
+    if isinstance(value, str) and value.strip():
+        return [item.strip() for item in value.split(",") if item.strip()]
+    return []
+
+
+def _norm_doi(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    normalized = value.strip().lower()
+    for prefix in ("https://doi.org/", "http://doi.org/", "doi:"):
+        if normalized.startswith(prefix):
+            normalized = normalized[len(prefix) :]
+    return normalized
 
 
 def _summaries_from_payload(payload: dict[str, Any]) -> list[IndexedPaperSummary]:
@@ -213,6 +383,7 @@ def _summary_from_group(source_path: str, items: list[dict[str, Any]]) -> Indexe
         year=metadata.get("year"),
         doi=str(metadata.get("doi") or ""),
         chunk_count=len(items),
+        paper_id=str(metadata.get("paper_id") or ""),
     )
 
 

@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import re
+
 import fitz
 
 from rag_paper.models import PaperDocument
-from rag_paper.title_quality import best_title, is_trusted_title
+from rag_paper.title_quality import is_trusted_title, pick_title_line
 
 
 def extract_pdf_text(path: Path, extra_metadata: dict[str, object] | None = None) -> PaperDocument:
@@ -16,6 +18,7 @@ def extract_pdf_text(path: Path, extra_metadata: dict[str, object] | None = None
     if extra_metadata:
         metadata.update(extra_metadata)
 
+    metadata.update(source_path=str(path.resolve()), file_name=path.name)
     pages: list[str] = []
     with fitz.open(path) as doc:
         if doc.metadata:
@@ -24,6 +27,34 @@ def extract_pdf_text(path: Path, extra_metadata: dict[str, object] | None = None
                 metadata["title"] = pdf_title
             if doc.metadata.get("author") and not metadata.get("authors"):
                 metadata["authors"] = [doc.metadata["author"]]
+        if len(doc):
+            first = doc[0].get_text()
+            patent = re.search(r"\(54\)发明名称\s*([^\n]+)", first)
+            if patent:
+                metadata.setdefault("title", patent[1].strip())
+                if re.fullmatch(r"CN\d+[AB]", path.stem):
+                    metadata.setdefault("patent_id", path.stem)
+                inventors = re.search(r"\(72\)发明人\s*(.+?)\(74\)", first, re.S)
+                if inventors:
+                    metadata.setdefault("authors", inventors[1].split())
+                grant = re.search(r"CN\s*\d+\s*B\s*(\d{4})\.", first)
+                if grant:
+                    metadata.setdefault("year", int(grant[1]))
+            if re.fullmatch(r"\d{4}\.\d{4,5}(?:v\d+)?", path.stem):
+                metadata.setdefault("arxiv_id", path.stem)
+            if not is_trusted_title(metadata.get("title")):
+                # Multi-line titles often span separate blocks of identical font size.
+                lines = []
+                for block in doc[0].get_text("dict", flags=0)["blocks"]:
+                    for line in block.get("lines", []):
+                        spans = line["spans"]
+                        text = "".join(s["text"] for s in spans).strip()
+                        if text and line["bbox"][1] < doc[0].rect.height * 0.45:
+                            lines.append((max(s["size"] for s in spans), text))
+                size = max((n for n, t in lines if is_trusted_title(t)), default=0)
+                candidate = " ".join(t for n, t in lines if n >= size - 0.5 and is_trusted_title(t))
+                if size >= 13 and is_trusted_title(candidate):
+                    metadata["title"] = candidate
         metadata["page_count"] = doc.page_count
         for page_number, page in enumerate(doc, start=1):
             text = page.get_text("text")
@@ -33,19 +64,8 @@ def extract_pdf_text(path: Path, extra_metadata: dict[str, object] | None = None
     text = "".join(pages).strip()
     if not is_trusted_title(metadata.get("title")):
         metadata.pop("title", None)
-        inferred_title = best_title(_title_from_first_page(text), file_name=path.name)
+        inferred_title = pick_title_line(text.splitlines(), file_name=path.name)
         if inferred_title:
             metadata["title"] = inferred_title
 
     return PaperDocument(path=path, text=text, metadata=metadata)
-
-
-def _title_from_first_page(text: str) -> str:
-    lines = [
-        line.strip()
-        for line in text.splitlines()[:80]
-        if 8 <= len(line.strip()) <= 220 and not line.strip().startswith("[Page ")
-    ]
-    if not lines:
-        return ""
-    return max(lines[:8], key=len)

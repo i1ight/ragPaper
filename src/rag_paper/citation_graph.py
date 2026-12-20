@@ -7,7 +7,8 @@ from typing import Any
 
 from rag_paper.config import AppConfig
 from rag_paper.indexer import discover_configured_pdfs
-from rag_paper.metadata import load_paper_metadata, metadata_for_pdf
+from rag_paper.metadata import metadata_for_pdf
+from rag_paper.catalog import Catalog
 
 
 @dataclass(frozen=True)
@@ -19,7 +20,7 @@ class CitationGraphSummary:
 
 
 def build_citation_graph(config: AppConfig) -> CitationGraphSummary:
-    metadata_map = load_paper_metadata(config.metadata_path)
+    metadata_map = Catalog(config).metadata_map()
     candidates = discover_configured_pdfs(config)
 
     nodes: dict[str, dict[str, Any]] = {}
@@ -27,6 +28,7 @@ def build_citation_graph(config: AppConfig) -> CitationGraphSummary:
     openalex_to_node: dict[str, str] = {}
     path_to_node: dict[str, str] = {}
 
+    ambiguous = set()
     for candidate in candidates:
         metadata = metadata_for_pdf(metadata_map, candidate.path)
         node_id = _node_id(candidate.path, metadata)
@@ -34,11 +36,15 @@ def build_citation_graph(config: AppConfig) -> CitationGraphSummary:
         path_to_node[str(candidate.path)] = node_id
         doi = _normalized_doi(metadata.get("doi"))
         if doi:
+            if doi in doi_to_node and doi_to_node[doi] != node_id:
+                ambiguous.add(doi)
             doi_to_node[doi] = node_id
         openalex_id = _string(metadata.get("openalex_id"))
         if openalex_id:
             openalex_to_node[openalex_id] = node_id
 
+    for doi in ambiguous:
+        doi_to_node.pop(doi)
     edges: list[dict[str, str]] = []
     seen_edges: set[tuple[str, str, str]] = set()
 
@@ -98,6 +104,8 @@ def build_citation_graph(config: AppConfig) -> CitationGraphSummary:
 
 
 def _node_id(path: Path, metadata: dict[str, Any]) -> str:
+    if metadata.get("paper_id"):
+        return "sha256:" + metadata["paper_id"]
     doi = _normalized_doi(metadata.get("doi"))
     if doi:
         return f"doi:{doi}"
@@ -167,12 +175,9 @@ def _normalized_doi(value: Any) -> str:
 def _to_mermaid(nodes: dict[str, dict[str, Any]], edges: list[dict[str, str]]) -> str:
     lines = ["```mermaid", "graph TD"]
     for node_id, node in nodes.items():
-        lines.append(f"  {_mermaid_id(node_id)}[\"{_escape_mermaid_label(_node_label(node))}\"]")
+        lines.append(f'  {_mermaid_id(node_id)}["{_escape_mermaid_label(_node_label(node))}"]')
     for edge in edges:
-        lines.append(
-            "  "
-            f"{_mermaid_id(edge['source'])} --> {_mermaid_id(edge['target'])}"
-        )
+        lines.append(f"  {_mermaid_id(edge['source'])} --> {_mermaid_id(edge['target'])}")
     lines.append("```")
     lines.append("")
     return "\n".join(lines)

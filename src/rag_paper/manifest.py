@@ -5,6 +5,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from rag_paper.metadata import save_paper_metadata
 
 
 def file_sha256(path: Path) -> str:
@@ -37,7 +38,9 @@ class IndexManifest:
         if not item:
             return False
         signature = file_stat_signature(pdf_path)
-        return item.get("size") == signature["size"] and item.get("mtime_ns") == signature["mtime_ns"]
+        return (
+            item.get("size") == signature["size"] and item.get("mtime_ns") == signature["mtime_ns"]
+        )
 
     def is_current(self, pdf_path: Path, digest: str) -> bool:
         item = self.get(pdf_path)
@@ -61,7 +64,4 @@ class IndexManifest:
         return list(item.get("chunk_ids") or [])
 
     def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("w", encoding="utf-8") as f:
-            json.dump(self.payload, f, indent=2, ensure_ascii=False)
-            f.write("\n")
+        save_paper_metadata(self.path, self.payload)

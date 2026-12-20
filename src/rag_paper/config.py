@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from typing import Literal
 
+import yaml
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 MetadataProviderName = Literal["crossref", "openalex"]
@@ -66,14 +67,13 @@ class IndexingConfig(BaseModel):
     assume_yes: bool = False
     max_files: int | None = Field(default=None, ge=0)
     failed_path: str = "./rag_paper_data/logs/index_failed.jsonl"
+    status_path: str = ""
 
 
 class MetadataEnrichmentConfig(BaseModel):
     enabled: bool = True
     provider: MetadataProviderName = "crossref"
-    providers: list[MetadataProviderName] = Field(
-        default_factory=lambda: ["crossref", "openalex"]
-    )
+    providers: list[MetadataProviderName] = Field(default_factory=lambda: ["crossref", "openalex"])
     timing: Literal["per_file", "after_index", "manual"] = "per_file"
     base_url: str = "https://api.crossref.org"
     openalex_base_url: str = "https://api.openalex.org"
@@ -85,9 +85,13 @@ class MetadataEnrichmentConfig(BaseModel):
     http_proxy: str = ""
     https_proxy: str = ""
     socks5_proxy: str = ""
-    min_title_score: float = Field(default=0.0, ge=0)
+    min_title_score: float = Field(default=3.0, ge=0)
+    min_openalex_score: float = Field(default=0.5, ge=0)
+    min_title_similarity: float = Field(default=0.6, ge=0, le=1)
+    min_title_similarity_high: float = Field(default=0.85, ge=0, le=1)
     max_query_chars: int = Field(default=300, gt=0)
     cache_path: str = "./rag_paper_data/cache/metadata_enrichment.sqlite3"
+    review_path: str = ""
 
     @model_validator(mode="before")
     @classmethod
@@ -113,8 +117,13 @@ class MetadataEnrichmentConfig(BaseModel):
 
 
 class DedupConfig(BaseModel):
-    enabled: bool = False
-    semantic_enabled: bool = True
+    # On by default so duplicate papers (e.g. the same paper in two roots) are
+    # flagged during indexing. semantic dedup is opt-in: it embeds every
+    # candidate's signature on each run, so it stays off by default to keep
+    # `index` fast. Metadata dedup (DOI / title+year) already catches exact
+    # duplicates cheaply; set semantic_enabled=true for a thorough sweep.
+    enabled: bool = True
+    semantic_enabled: bool = False
     action: Literal["report", "skip"] = "report"
     report_path: str = "./rag_paper_data/logs/duplicate_papers.json"
     similarity_threshold: float = Field(default=0.92, ge=0, le=1)
@@ -139,11 +148,44 @@ class RetrievalConfig(BaseModel):
     default_top_k: int = 8
     vector_weight: float = 0.65
     bm25_weight: float = 0.35
+    fusion: Literal["rrf", "linear"] = "rrf"
+    rrf_k: int = 60
+
+
+class RerankerConfig(BaseModel):
+    enabled: bool = True
+    provider: Literal["ollama"] = "ollama"
+    base_url: str = "http://127.0.0.1:11434"
+    model: str = "dengcao/Qwen3-Reranker-4B:Q5_K_M"
+    instruction: str = "Given a web search query, retrieve relevant passages that answer the query."
+    top_k: int = Field(default=20, gt=0)  # candidates to rerank per query
+    timeout_seconds: int = 60
+    concurrency: int = Field(default=4, ge=1)
+    top_logprobs: int = Field(default=10, ge=1)  # Ollama top_logprobs for P(yes)
+
+
+class IPGrant(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    ip: str
+    allow_pdf: bool = False
+    allow_edits: bool = False
 
 
 class McpConfig(BaseModel):
+    # Never silently discard a misspelled access-control setting.
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    allow_pdf: bool = True
+    allow_edits: bool = True
     host: str = "127.0.0.1"
-    port: int = 8765
+    port: int = Field(default=8765, ge=1, le=65535)
+    access_mode: Literal["loopback", "lan", "allowlist"] = "loopback"
+    allowed_ips: list[str | IPGrant] = Field(default_factory=list)
+    session_idle_seconds: int = Field(default=1800, gt=0)
+    max_sessions: int = Field(default=128, gt=0)
+    bearer_token_env: str | None = Field(default=None, pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
+    tls_certfile: str | None = Field(default=None, min_length=1)
+    tls_keyfile: str | None = Field(default=None, min_length=1)
     transport: Literal["stdio", "sse", "streamable-http"] = "streamable-http"
 
     @property
@@ -158,7 +200,9 @@ class McpConfig(BaseModel):
     def endpoint_url(self) -> str | None:
         if self.endpoint_path is None:
             return None
-        return f"http://{self.host}:{self.port}{self.endpoint_path}"
+        scheme = "https" if self.tls_certfile else "http"
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        return f"{scheme}://{host}:{self.port}{self.endpoint_path}"
 
 
 class LoggingConfig(BaseModel):
@@ -176,13 +220,12 @@ class AppConfig(BaseModel):
     papers: list[PaperRootConfig] = Field(default_factory=lambda: [PaperRootConfig()])
     chroma: ChromaConfig = Field(default_factory=ChromaConfig)
     indexing: IndexingConfig = Field(default_factory=IndexingConfig)
-    metadata_enrichment: MetadataEnrichmentConfig = Field(
-        default_factory=MetadataEnrichmentConfig
-    )
+    metadata_enrichment: MetadataEnrichmentConfig = Field(default_factory=MetadataEnrichmentConfig)
     dedup: DedupConfig = Field(default_factory=DedupConfig)
     citation_graph: CitationGraphConfig = Field(default_factory=CitationGraphConfig)
     display: DisplayConfig = Field(default_factory=DisplayConfig)
     retrieval: RetrievalConfig = Field(default_factory=RetrievalConfig)
+    reranker: RerankerConfig = Field(default_factory=RerankerConfig)
     mcp: McpConfig = Field(default_factory=McpConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
 
@@ -201,10 +244,12 @@ class AppConfig(BaseModel):
         indexing = dict(normalized.get("indexing") or {})
         indexing.setdefault("metadata_path", f"{data_dir}/paper_metadata.json")
         indexing.setdefault("failed_path", f"{data_dir}/logs/index_failed.jsonl")
+        indexing.setdefault("status_path", f"{data_dir}/logs/index_status.json")
         normalized["indexing"] = indexing
 
         enrichment = dict(normalized.get("metadata_enrichment") or {})
         enrichment.setdefault("cache_path", f"{data_dir}/cache/metadata_enrichment.sqlite3")
+        enrichment.setdefault("review_path", f"{data_dir}/logs/enrichment_review.jsonl")
         normalized["metadata_enrichment"] = enrichment
 
         dedup = dict(normalized.get("dedup") or {})
@@ -289,6 +334,10 @@ class AppConfig(BaseModel):
         return Path(self.indexing.failed_path).expanduser().resolve()
 
     @property
+    def index_status_path(self) -> Path:
+        return Path(self.indexing.status_path).expanduser().resolve()
+
+    @property
     def stats_path(self) -> Path:
         return Path(self.logging.stats_path).expanduser().resolve()
 
@@ -308,19 +357,43 @@ class AppConfig(BaseModel):
     def metadata_cache_path(self) -> Path:
         return Path(self.metadata_enrichment.cache_path).expanduser().resolve()
 
+    @property
+    def enrichment_review_path(self) -> Path:
+        return Path(self.metadata_enrichment.review_path).expanduser().resolve()
+
+
+def _unique_mapping(pairs):
+    result = {}
+    for key, value in pairs:
+        if not isinstance(key, str) or key in result:
+            raise ValueError("Config keys must be unique strings")
+        result[key] = value
+    return result
+
+
+class _ConfigLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        return _unique_mapping(self.construct_pairs(node, deep=deep))
+
 
 def load_config(path: str | Path) -> AppConfig:
     config_path = Path(path).expanduser().resolve()
-    if not config_path.exists():
-        raise FileNotFoundError(f"Config file not found: {config_path}")
-    with config_path.open("r", encoding="utf-8") as f:
-        return AppConfig.model_validate(json.load(f))
+    with config_path.open("r", encoding="utf-8-sig") as f:
+        if config_path.suffix.lower() in (".yaml", ".yml"):
+            data = yaml.load(f, Loader=_ConfigLoader)
+        else:
+            data = json.load(f, object_pairs_hook=_unique_mapping)
+    return AppConfig.model_validate(data)
 
 
-def write_default_config(path: str | Path) -> Path:
-    config_path = Path(path).expanduser().resolve()
+def write_default_config(path: str | Path, config: AppConfig | None = None) -> Path:
+    config_path = Path(path).expanduser().absolute()
     config_path.parent.mkdir(parents=True, exist_ok=True)
-    with config_path.open("w", encoding="utf-8") as f:
-        json.dump(AppConfig().model_dump(by_alias=True), f, indent=2, ensure_ascii=False)
-        f.write("\n")
+    data = (config or AppConfig()).model_dump(by_alias=True, mode="json")
+    if config_path.suffix.lower() in (".yaml", ".yml"):
+        content = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
+    else:
+        content = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    with config_path.open("x", encoding="utf-8") as f:
+        f.write(content)
     return config_path

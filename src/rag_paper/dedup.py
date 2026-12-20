@@ -10,7 +10,8 @@ from rag_paper.config import AppConfig
 from rag_paper.embeddings import EmbeddingProvider, build_embedding_provider
 from rag_paper.indexer import PdfCandidate, discover_configured_pdfs
 from rag_paper.logging import logger
-from rag_paper.metadata import load_paper_metadata, metadata_for_pdf
+from rag_paper.metadata import metadata_for_pdf
+from rag_paper.catalog import Catalog
 from rag_paper.pdf import extract_pdf_text
 
 
@@ -36,7 +37,7 @@ def run_dedup_report(
     file_path: str | None = None,
     max_files: int | None = None,
 ) -> DedupSummary:
-    metadata_map = load_paper_metadata(config.metadata_path)
+    metadata_map = Catalog(config).metadata_map()
     candidates = _dedup_candidates(config, file_path=file_path)
     if max_files is not None:
         candidates = candidates[:max_files]
@@ -200,7 +201,9 @@ def _semantic_duplicate_pairs(
     embeddings: EmbeddingProvider,
 ) -> list[DuplicatePair]:
     signatures = [
-        semantic_signature_text(config, candidate.path, metadata_for_pdf(metadata_map, candidate.path))
+        semantic_signature_text(
+            config, candidate.path, metadata_for_pdf(metadata_map, candidate.path)
+        )
         for candidate in candidates
     ]
     vectors = embeddings.embed_texts(signatures) if signatures else []
