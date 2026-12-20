@@ -12,11 +12,16 @@ dist/
 .env.*
 !.env.example
 config.json
+config.yaml
+config.yml
 paper_metadata.json
 papers/
 chroma_db/
 rag_paper_data/
 logs/
+
+# Local Ollama regression with private PDF fixtures
+/tests/test_ollama_live.py
 
 # Test and tooling caches
 .pytest_cache/
@@ -27,7 +32,9 @@ coverage.xml
 htmlcov/
 
 # Local workspace metadata
+/docs/
 .agents/
+.claude/
 .codex/
 
 # OS and editor files
