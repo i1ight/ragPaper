@@ -293,3 +293,171 @@ def test_mcp_redacts_local_paths_including_legacy_history(library):
         assert str(config.pdf_dir) in config.index_status_path.read_text(encoding="utf-8").replace(
             "\\\\", "\\"
         )
+
+
+def test_online_log_tail_and_per_import_enrichment_override(library, monkeypatch):
+    from rag_paper.logging import server_logging
+
+    config, _ = library
+    config.metadata_enrichment.enabled = True
+
+    def forbidden(*args, **kw):
+        pytest.fail("unexpected DOI lookup")
+
+    monkeypatch.setattr("rag_paper.enrichment.enrich_targets", forbidden)
+    for n in range(7):
+        pdf(config.pdf_dir / f"a{n}.pdf", f"Alpha {n}")
+    events = []
+    with server_logging(config), running(config):
+        result = submit(
+            config,
+            dict(action="index", yes=True, live=True, options=dict(skip_enrichment=True)),
+            progress=events.append,
+        )
+    assert result["indexed_files"] == 7
+    assert config.metadata_enrichment.enabled
+    lines = events[-1]["log_lines"]
+    assert len(lines) == 5 and "a6.pdf" in lines[-1] and "a2.pdf" in lines[0]
+    assert all(len(e["log_lines"]) <= 5 for e in events)
+    records = Path(config.logging.server_path).read_text(encoding="utf-8")
+    assert records.count("index.file_complete") == 7
+    assert "index.completed" in records
+
+
+def test_reparse_preserves_all_vectors_and_works_online(library, monkeypatch, tmp_path):
+    config, cfg = library
+    path = config.pdf_dir / "example.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((40, 40), "Published as a conference paper at ICLR 2026")
+        page.insert_text((40, 90), "ALPHA NARRATIVE UNDER-\nSTANDING", fontsize=17)
+        page.insert_text((40, 710), "arXiv:2401.01234v2 [cs.AI] 12 Feb 2025")
+        doc.save(path)
+    submit(config, dict(action="index", yes=True))
+    runner = CliRunner()
+
+    def command(action, *flags):
+        result = runner.invoke(cli, ["library", action, "--config", str(cfg), *flags])
+        assert result.exit_code == 0, result.output
+        return json.loads(result.stdout)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Reparse must not call embeddings")
+
+    with running(config) as r:
+        lib = r.library
+        pid = lib.search()[0]["paper_id"]
+        with lib.db(True) as db:
+            lib.save(
+                db,
+                pid,
+                dict(
+                    title="ALPHA NARRATIVE UNDER-",
+                    tags=["Keep"],
+                    abstract="Alpha summary",
+                    authors=["Editor"],
+                ),
+                "index",
+                "old import",
+            )
+        assert lib.sync(pid)
+        lib.lock(pid, ["arxiv_category"])
+        revision = lib.get(pid)["revision"]
+
+        def snapshot():
+            payload = r.store.collection.get(include=["documents", "embeddings"])
+            return {
+                cid: (text, vec.tobytes())
+                for cid, text, vec in zip(
+                    payload["ids"], payload["documents"], payload["embeddings"]
+                )
+            }
+
+        before = snapshot()
+        assert len(before) == 2
+        cached = r._get_bm25_corpus()
+        monkeypatch.setattr(OllamaEmbeddingProvider, "iter_embeddings", forbidden)
+        report = tmp_path / "quality.json"
+        command("quality", "--output", str(report))
+        counts = json.loads(report.read_text(encoding="utf8"))["counts"]
+        assert counts["truncated_title"] == counts["missing_year"] == counts["missing_doi"] == 1
+        assert r._get_bm25_corpus() is cached
+        preview = command("reparse", "--paper-id", pid[:10])
+        assert preview["counts"] == {"preview": 1}
+        assert lib.get(pid)["revision"] == revision
+        assert "year" in preview["papers"][0]["diff"]
+        result = command("reparse", "--apply")
+        assert result["counts"] == {"synced": 1}
+        assert lib.history(pid)[0]["batch"] == result["batch"]
+        assert snapshot() == before
+        meta = lib.get(pid)["metadata"]
+        assert meta["title"] == "ALPHA NARRATIVE UNDERSTANDING"
+        assert meta["year"] == 2026 and meta["preprint_year"] == 2024
+        assert (
+            "arxiv_category" not in meta
+            and meta["tags"] == ["Keep"]
+            and meta["authors"] == ["Editor"]
+        )
+        corpus = r._get_bm25_corpus()
+        assert corpus is not cached and corpus.ranking.lookup[("arxiv", "2401.01234")]
+        assert all(m["title"] == meta["title"] for m in corpus.metadatas)
+        assert command("reparse", "--apply")["counts"] == {"unchanged": 1}
+    assert command("quality", "--limit", "1")["counts"] == {"missing_doi": 1}
+
+
+def test_reparse_batch_skips_review_and_replaced_file(library, monkeypatch):
+    config, cfg = library
+    for i in range(3):
+        pdf(config.pdf_dir / f"{i}.pdf", f"Alpha study {i}")
+    submit(config, dict(action="index", yes=True))
+    with running(config) as r:
+        lib = r.library
+        ids = sorted(p["paper_id"] for p in lib.search())
+        for pid in ids:
+            with lib.db(True) as db:
+                lib.save(db, pid, {"year": 2020}, "index", "old")
+            assert lib.sync(pid)
+        pdf(config.pdf_dir / lib.get(ids[0])["files"][0], "Beta")
+        lib.edit(ids[1], lib.get(ids[1])["revision"], {"year": 2022}, dry_run=False)
+
+        def forbidden(*args, **kwargs):
+            pytest.fail("Unexpected vector request")
+
+        monkeypatch.setattr(OllamaEmbeddingProvider, "iter_embeddings", forbidden)
+        assert (
+            submit(config, dict(action="quality", options=dict(offset=1, limit=1)))["papers"][0][
+                "paper_id"
+            ]
+            == ids[1]
+        )
+        result = submit(config, dict(action="reparse", options=dict(apply=True, fields="title")))
+        assert result["counts"] == {"failed": 1, "skipped": 1, "synced": 1}
+        assert "title" not in lib.get(ids[0])["metadata"]
+        assert "title" not in lib.get(ids[1])["metadata"]
+        assert lib.get(ids[2])["metadata"]["title"].startswith("Alpha")
+
+
+def test_reparse_retry_after_restart_is_metadata_only(library, monkeypatch):
+    config, _ = library
+    pdf(config.pdf_dir / "example.pdf", "Alpha paper")
+    submit(config, dict(action="index", yes=True))
+    with running(config) as r:
+        lib = r.library
+        pid = lib.search()[0]["paper_id"]
+        with lib.db(True) as db:
+            lib.save(db, pid, {"title": "Alpha-", "abstract": "Alpha abstract"}, "index", "old")
+        assert lib.sync(pid)
+
+        def forbidden(*args, **kwargs):
+            pytest.fail("Retry must preserve abstract vectors")
+
+        monkeypatch.setattr(OllamaEmbeddingProvider, "iter_embeddings", forbidden)
+        monkeypatch.setattr(lib, "project_metadata", lambda *args: 1 / 0)
+        result = submit(config, dict(action="reparse", options=dict(apply=True)))
+        assert result["counts"] == {"sync_pending": 1}
+        assert submit(config, dict(action="quality"))["counts"]["sync_pending"] == 1
+    assert submit(config, dict(action="retry")) == {pid: True}
+    with running(config) as r:
+        with r.library.db() as db:
+            assert not db.execute("SELECT * FROM metadata_only_tasks").fetchall()
+        assert len(r.store.collection.get()["ids"]) == 2

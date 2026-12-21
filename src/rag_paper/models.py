@@ -32,4 +32,4 @@ class SearchResult:
     other_chunk_ids: list[str] | None = None
     # Populated only when a reranker re-scored this candidate:
     rerank_score: float | None = None
-
+    exact_match: str | None = None

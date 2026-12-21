@@ -4,9 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rag-paper"
-version = "3.0.2"
+version = "1.0.1"
 description = "Local paper vectorization and MCP retrieval service for Codex CLI and Claude Code."
 readme = "README.md"
+classifiers = ["Development Status :: 5 - Production/Stable"]
 requires-python = ">=3.10"
 dependencies = [
     "chromadb>=0.5.0",
@@ -25,6 +26,7 @@ dependencies = [
     "structlog>=24.1.0",
     "tiktoken>=0.7",
     "uvicorn>=0.30",
+    "tzdata>=2024.1; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]

@@ -100,3 +100,7 @@ logging:
   level: INFO
   json: true
   stats_path: ./rag_paper_data/logs/retrieval_stats.jsonl
+  timezone: null
+  server_path: ./rag_paper_data/logs/server.jsonl
+  max_bytes: 10485760
+  backup_count: 5

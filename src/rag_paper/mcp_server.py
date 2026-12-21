@@ -5,10 +5,12 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 
 from rag_paper.config import AppConfig
+from rag_paper.admin_jobs import handle_request
+from rag_paper.local_admin import writer, admin_worker
 from rag_paper.library_tools import register_library_tools
 from rag_paper.indexer import load_index_status
-from rag_paper.inspection import inspect_indexed_paper, inspect_indexed_papers, paper_citations
-from rag_paper.logging import configure_logging
+from rag_paper.inspection import ChromaInspector, paper_citations
+from rag_paper.logging import configure_logging, server_logging
 from rag_paper.network import PaperMCP, Permissions
 from rag_paper.retrieval import HybridRetriever, result_to_dict
 
@@ -50,7 +52,9 @@ def _build_server(config: AppConfig, retriever: HybridRetriever, grant: Permissi
     ) -> list[dict[str, Any]]:
         """Hybrid BM25 + vector search over indexed paper chunks.
 
-        Returns chunk-granular results ranked by a fused score; a single paper can
+        Full title, DOI or arXiv ID matches come first (exact_match). Respect the
+        returned order, since score and rerank_score are individual signals.
+        Results are chunk-granular. A single paper can
         appear multiple times. Optional filters: author (substring), year (exact),
         tag, file_name.
 
@@ -115,7 +119,7 @@ def _build_server(config: AppConfig, retriever: HybridRetriever, grant: Permissi
     @mcp.tool()
     def list_indexed_papers(limit: int | None = 10) -> dict[str, Any]:
         """List papers currently stored in local Chroma."""
-        summary = inspect_indexed_papers(config, limit=limit)
+        summary = ChromaInspector(config, retriever.store).summarize(limit=limit)
         return {
             "paper_count": summary.paper_count,
             "chunk_count": summary.chunk_count,
@@ -133,7 +137,7 @@ def _build_server(config: AppConfig, retriever: HybridRetriever, grant: Permissi
         include_all_chunks: bool = False,
     ) -> list[dict[str, Any]]:
         """Show detailed Chroma metadata for matching indexed papers."""
-        details = inspect_indexed_paper(config, selector, limit=limit)
+        details = ChromaInspector(config, retriever.store).details(selector, limit=limit)
         payload: list[dict[str, Any]] = []
         for detail in details:
             item = {k: v for k, v in detail.__dict__.items() if k != "source_path"}
@@ -183,8 +187,7 @@ def _build_server(config: AppConfig, retriever: HybridRetriever, grant: Permissi
             "endpoint": config.mcp.endpoint_url,
             "embedding_provider": config.embedding.provider,
             "ollama_model": config.ollama.model,
-            "paper_roots": [str(path) for path in config.paper_dirs],
-            "chroma_dir": str(config.chroma_dir),
+            "paper_root_count": len(config.paper_dirs),
             "collection": config.chroma.collection,
         }
 
@@ -204,6 +207,13 @@ def _build_server(config: AppConfig, retriever: HybridRetriever, grant: Permissi
         a larger limit returns a short newest-first history.
         """
         records = load_index_status(config, limit=limit)
+        # Older histories may include absolute paths from a different OS.
+        for record in records:
+            mode = record.get("mode")
+            if isinstance(mode, dict):
+                for field in ("file", "file_path"):
+                    if isinstance(mode.get(field), str):
+                        mode[field] = mode[field].replace("\\", "/").rsplit("/", 1)[-1]
         return {
             "latest": records[0] if records else None,
             "history": records,
@@ -214,10 +224,12 @@ def _build_server(config: AppConfig, retriever: HybridRetriever, grant: Permissi
 
 
 def run_mcp_server(config: AppConfig) -> None:
-    configure_logging(config)
-    retriever = HybridRetriever(config)
-    try:
-        server = _server_for_retriever(config, retriever)
-        server.run(transport=config.mcp.transport)
-    finally:
-        retriever.close()
+    with writer(config), server_logging(config):
+        retriever = HybridRetriever(config)
+        retriever.resident = True
+        try:
+            server = _server_for_retriever(config, retriever)
+            with admin_worker(config, lambda job, channel: handle_request(retriever, job, channel)):
+                server.run(transport=config.mcp.transport)
+        finally:
+            retriever.close()

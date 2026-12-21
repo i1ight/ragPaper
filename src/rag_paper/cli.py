@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import json
 import locale
-import time
-from dataclasses import asdict
 from datetime import datetime, timezone, tzinfo
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -15,47 +13,41 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
-from rag_paper.catalog import catalog_for
-from rag_paper.citation_graph import build_citation_graph
+from rag_paper.admin_jobs import submit
+from rag_paper.citation_graph import CitationGraphSummary
 from rag_paper.config import AppConfig, load_config, write_default_config
-from rag_paper.dedup import run_dedup_report
-from rag_paper.enrichment import discover_enrichment_targets, enrich_targets
+from rag_paper.dedup import DedupSummary
+from rag_paper.enrichment import EnrichmentSummary
 from rag_paper.indexer import (
     IndexPlan,
     SkipMarkerHit,
-    count_total_chunks,
-    record_index_status,
-    refresh_chunk_metadata,
-    run_indexing,
+    RootPlanSummary,
+    IndexSummary,
+    RefreshSummary,
+    IndexProgress,
 )
 from rag_paper.inspection import (
     IndexedPaperDetail,
-    delete_indexed_paper_details,
-    inspect_indexed_paper,
-    inspect_indexed_papers,
-    is_pdf_indexed,
+    IndexedPaperSummary,
+    IndexedLibrarySummary,
 )
 from rag_paper.logging import configure_logging
 from rag_paper.mcp_server import run_mcp_server
-from rag_paper.metadata import metadata_for_pdf
 from rag_paper.progress import index_display
 from rag_paper.network import AccessPolicy
-from rag_paper.retrieval import HybridRetriever, result_to_dict
 
 console = Console()
 McpTransport = Literal["stdio", "sse", "streamable-http"]
 
 
-def load_app_config(
-    config_path: str | None, *, progress_console: Console | None = None
-) -> AppConfig:
+def load_app_config(config_path: str | None) -> AppConfig:
     if config_path is None:
         paths = [p for p in ("config.yaml", "config.yml", "config.json") if Path(p).exists()]
         if len(paths) > 1:
             raise click.ClickException("Multiple config files found. Select one with --config.")
         config_path = paths[0] if paths else None
     config = load_config(config_path) if config_path is not None else AppConfig()
-    configure_logging(config, progress_console=progress_console)
+    configure_logging(config)
     return config
 
 
@@ -76,46 +68,70 @@ def cli() -> None:
 @click.argument(
     "action",
     type=click.Choice(
-        ["migrate", "audit", "retry", "reviews", "approve", "reject", "lock", "export"]
+        [
+            "quality",
+            "reparse",
+            "migrate",
+            "audit",
+            "retry",
+            "reviews",
+            "approve",
+            "reject",
+            "lock",
+            "export",
+        ]
     ),
 )
 @config_option
-@click.option("--apply", is_flag=True, help="Commit migration (default preview)")
+@click.option("--apply", is_flag=True, help="Apply reparse or migration changes (default preview)")
 @click.option("--review-id", type=int)
-@click.option("--paper-id")
+@click.option("--paper-id", help="Paper SHA-256 or unique prefix (at least 8 characters).")
+@click.option("--limit", type=click.IntRange(min=1), help="Maximum papers for quality or reparse.")
 @click.option(
-    "--fields", default="", help="Comma-separated list of locked fields. Empty unlocks all."
+    "--offset", type=click.IntRange(min=0), default=0, help="Skip papers in SHA-256 order."
+)
+@click.option(
+    "--fields",
+    default="",
+    help="Comma-separated reparse or lock fields. Empty unlocks all for lock.",
 )
 @click.option("--output", type=click.Path(path_type=Path))
-def library_command(action, config_path, apply, review_id, paper_id, fields, output):
+def library_command(action, config_path, apply, review_id, paper_id, fields, output, limit, offset):
     """Manage SQLite records, synchronize Chroma and resolve agent reviews."""
-    library = catalog_for(load_app_config(config_path))
-    try:
-        if action == "migrate":
-            result = library.import_index(apply)
-        elif action == "audit":
-            result = library.audit()
-        elif action == "retry":
-            result = library.retry()
-        elif action == "reviews":
-            result = library.reviews()
-        elif action == "lock":
-            if not paper_id:
-                raise click.UsageError("Provide --paper-id")
-            library.lock(paper_id, [x.strip() for x in fields.split(",") if x.strip()])
-            result = library.get(paper_id)
-        elif action == "export":
-            if not output:
-                raise click.UsageError("Provide --output for a new JSON file")
+    config = load_app_config(config_path)
+    if action == "export" and not output:
+        raise click.UsageError("Provide --output for a new JSON file")
+    options = {}
+    if action in {"quality", "reparse"}:
+        if output and (output.exists() or not output.parent.is_dir()):
+            raise click.UsageError("Provide a new output file in an existing directory")
+        if paper_id and (offset or limit):
+            raise click.UsageError("Use --paper-id or --limit/--offset separately")
+        options = dict(paper_id=paper_id, limit=limit, offset=offset)
+        if action == "reparse":
+            options.update(apply=apply, fields=fields)
+        elif apply or fields:
+            raise click.UsageError("quality is read-only and checks all fields")
+    elif action == "migrate":
+        options = dict(apply=apply)
+    elif action in {"approve", "reject", "lock", "retry"}:
+        options = dict(review_id=review_id, paper_id=paper_id, fields=fields)
+    result = submit(config, dict(action=action, options=options))
+    if output and action in {"export", "quality", "reparse"}:
+        # Only the calling CLI can choose a destination on its filesystem.
+        try:
             with output.open("x", encoding="utf-8") as f:
-                json.dump(library.metadata_map(), f, ensure_ascii=False, indent=2)
-            result = {"exported": str(output)}
-        else:
-            if not review_id:
-                raise click.UsageError("Provide --review-id")
-            result = library.decide(review_id, action == "approve")
-    except (ValueError, OSError) as exc:
-        raise click.ClickException(str(exc)) from exc
+                json.dump(result, f, ensure_ascii=False, indent=2)
+        except OSError as exc:
+            raise click.ClickException(str(exc)) from exc
+        result = {
+            "exported": str(output),
+            **(
+                {}
+                if action == "export"
+                else {"checked": result["checked"], "counts": result["counts"]}
+            ),
+        }
     click.echo(json.dumps(result, ensure_ascii=False, indent=2))
 
 
@@ -135,6 +151,9 @@ def init_config(path: str, from_json: str | None) -> None:
 @config_option
 @click.option("--force", is_flag=True, help="Re-index all selected PDFs.")
 @click.option("--file", "file_path", help="Index or refresh one PDF file.")
+@click.option(
+    "--skip-enrichment", is_flag=True, help="Skip external metadata lookups for this import only."
+)
 @click.option("--only-new", is_flag=True, help="Only index PDFs not present in the manifest.")
 @click.option("--retry-failed", is_flag=True, help="Retry PDFs recorded in the index failure log.")
 @click.option(
@@ -144,7 +163,7 @@ def init_config(path: str, from_json: str | None) -> None:
 )
 @click.option("--yes", is_flag=True, help="Start vectorization without interactive confirmation.")
 @click.option(
-    "--no-progress", is_flag=True, help="Hide the interactive PDF and chunk progress bars."
+    "--no-progress", is_flag=True, help="Disable the interactive progress and scrolling log panel."
 )
 @click.option(
     "--max-files", default=None, type=click.IntRange(min=0), help="Maximum PDFs to vectorize."
@@ -154,28 +173,56 @@ def index(
     force: bool,
     file_path: str | None,
     only_new: bool,
+    skip_enrichment: bool,
     retry_failed: bool,
     update_metadata_only: bool,
     no_progress: bool,
     yes: bool,
     max_files: int | None,
 ) -> None:
-    """Vectorize PDFs and store chunks in Chroma."""
+    """Import PDFs through the running local server, or directly when offline."""
     progress_console = Console(stderr=True)
-    show_progress = not no_progress and not update_metadata_only
-    config = load_app_config(
-        config_path, progress_console=progress_console if show_progress else None
+    show_progress = not no_progress
+    config = load_app_config(config_path)
+
+    def prompt(kind, data):
+        if kind == "plan":
+            _confirm_index_plan(
+                IndexPlan(data["total_files"], tuple(RootPlanSummary(**v) for v in data["roots"]))
+            )
+        elif kind == "markers":
+            hits = tuple(SkipMarkerHit(**v) for v in data)
+            if yes or config.indexing.assume_yes:
+                _ack_skip_markers(hits)
+            else:
+                _confirm_skip_markers(hits)
+        else:
+            raise click.ClickException("Unexpected server prompt")
+        return True
+
+    options = dict(
+        force=force,
+        only_new=only_new,
+        skip_enrichment=skip_enrichment,
+        retry_failed=retry_failed,
+        max_files=max_files,
+        update_metadata_only=update_metadata_only,
+        file_path=str(Path(file_path).expanduser().resolve()) if file_path else None,
     )
-    if update_metadata_only:
-        started = time.monotonic()
-        summary = refresh_chunk_metadata(config)
-        _record_index_update(
+    with index_display(progress_console, show_progress) as progress:
+        result = submit(
             config,
-            command="index",
-            mode={"update_metadata_only": True},
-            duration=time.monotonic() - started,
-            result=asdict(summary),
+            dict(
+                action="index",
+                yes=yes or config.indexing.assume_yes,
+                options=options,
+                live=progress is not None,
+            ),
+            prompt=prompt,
+            progress=(lambda data: progress(IndexProgress(**data))) if progress else None,
         )
+    if update_metadata_only:
+        summary = RefreshSummary(**result)
         table = Table(title="Index Metadata Refresh Summary")
         table.add_column("Metric")
         table.add_column("Value", justify="right")
@@ -184,36 +231,7 @@ def index(
         table.add_row("Papers skipped (no metadata)", str(summary.skipped_papers))
         console.print(table)
         return
-    confirm_plan = None if yes or config.indexing.assume_yes else _confirm_index_plan
-    confirm_skip_markers = (
-        _ack_skip_markers if yes or config.indexing.assume_yes else _confirm_skip_markers
-    )
-    started = time.monotonic()
-    with index_display(progress_console, show_progress) as progress:
-        summary = run_indexing(
-            config,
-            force=force,
-            file_path=file_path,
-            only_new=only_new,
-            retry_failed=retry_failed,
-            max_files=max_files,
-            confirm_plan=confirm_plan,
-            confirm_skip_markers=confirm_skip_markers,
-            on_progress=progress,
-        )
-    _record_index_update(
-        config,
-        command="index",
-        mode={
-            "force": force,
-            "file": file_path,
-            "only_new": only_new,
-            "retry_failed": retry_failed,
-            "update_metadata_only": False,
-        },
-        duration=time.monotonic() - started,
-        result=asdict(summary),
-    )
+    summary = IndexSummary(**result)
     table = Table(
         title="[bold cyan]rag-paper[/]  /  Index Summary",
         title_justify="left",
@@ -249,7 +267,9 @@ def index(
 def list_indexed_papers(config_path: str | None, limit: int | None, compact: bool) -> None:
     """Show papers currently stored in local Chroma."""
     config = load_app_config(config_path)
-    summary = inspect_indexed_papers(config, limit=limit)
+    data = submit(config, dict(action="list", options=dict(limit=limit)))
+    data["papers"] = [IndexedPaperSummary(**row) for row in data["papers"]]
+    summary = IndexedLibrarySummary(**data)
 
     if compact:
         table = Table(
@@ -317,7 +337,8 @@ def show_indexed_paper(
 ) -> None:
     """Show detailed Chroma metadata for matching indexed papers."""
     config = load_app_config(config_path)
-    details = inspect_indexed_paper(config, selector, limit=limit)
+    rows = submit(config, dict(action="show", options=dict(selector=selector, limit=limit)))
+    details = [IndexedPaperDetail(**row) for row in rows]
     if not details:
         raise click.ClickException(f"Indexed paper not found: {selector}")
     for detail in details:
@@ -343,28 +364,28 @@ def delete_indexed_paper_command(
 ) -> None:
     """Delete matching indexed papers from local Chroma."""
     config = load_app_config(config_path)
-    details = inspect_indexed_paper(config, selector, limit=limit)
-    if not details:
-        raise click.ClickException(f"Indexed paper not found: {selector}")
 
-    _print_delete_plan(details)
-    confirmed_details = details
-    if not yes and not config.indexing.assume_yes:
-        confirmed_details = _confirm_each_delete(details)
-    if not confirmed_details:
+    def prompt(kind, data):
+        details = [IndexedPaperDetail(**item) for item in data]
+        _print_delete_plan(details)
+        selected = details if yes or config.indexing.assume_yes else _confirm_each_delete(details)
+        return [d.source_path for d in selected]
+
+    summary = submit(
+        config, dict(action="delete", options=dict(selector=selector, limit=limit)), prompt=prompt
+    )
+    if not summary:
         console.print("No indexed papers selected for deletion.")
         return
-
-    summary = delete_indexed_paper_details(config, confirmed_details)
     table = Table(title="Delete Indexed Papers Summary")
     table.add_column("Metric")
     table.add_column("Value", justify="right")
-    table.add_row("Deleted papers", str(summary.deleted_papers))
-    table.add_row("Deleted chunks", str(summary.deleted_chunks))
+    table.add_row("Deleted papers", str(summary["deleted_papers"]))
+    table.add_row("Deleted chunks", str(summary["deleted_chunks"]))
     table.add_row("Chroma dir", str(config.chroma_dir))
     table.add_row("Collection", config.chroma.collection)
     console.print(table)
-    if summary.deleted_papers:
+    if summary["deleted_papers"]:
         console.print(
             "[bold yellow]Citation graph may now be stale. "
             "Run `rag-paper build-citation-graph` to refresh it.[/bold yellow]"
@@ -384,7 +405,11 @@ def dedupe_papers(
 ) -> None:
     """Build a duplicate-paper report."""
     config = load_app_config(config_path)
-    summary = run_dedup_report(config, file_path=file_path, max_files=max_files)
+    options = dict(
+        file_path=str(Path(file_path).expanduser().resolve()) if file_path else None,
+        max_files=max_files,
+    )
+    summary = DedupSummary(**submit(config, dict(action="dedup", options=options)))
 
     table = Table(title="Dedup Summary")
     table.add_column("Metric")
@@ -401,7 +426,7 @@ def dedupe_papers(
 def build_citation_graph_command(config_path: str | None) -> None:
     """Build a local citation graph JSON file from enriched metadata."""
     config = load_app_config(config_path)
-    summary = build_citation_graph(config)
+    summary = CitationGraphSummary(**submit(config, dict(action="graph")))
 
     table = Table(title="Citation Graph Summary")
     table.add_column("Metric")
@@ -442,35 +467,21 @@ def enrich_metadata_command(
 ) -> None:
     """Fetch DOI and bibliographic metadata for PDFs."""
     config = load_app_config(config_path)
-    if file_path and not is_pdf_indexed(config, file_path):
-        raise click.ClickException(
-            f"PDF is not indexed in local Chroma yet; run `rag-paper index --file {file_path}` first."
-        )
-    library = catalog_for(config)
-    metadata_map = library.metadata_map()
-    previous = metadata_map.copy()
-    targets = discover_enrichment_targets(config, metadata_map, file_path=file_path)
-    if max_files is not None:
-        targets = targets[:max_files]
 
-    if not yes and not config.indexing.assume_yes:
-        _confirm_enrichment_plan(len(targets))
+    def prompt(kind, count):
+        _confirm_enrichment_plan(count)
+        return True
 
-    summary = enrich_targets(
-        config,
-        targets,
-        metadata_map=metadata_map,
+    options = dict(
+        file_path=str(Path(file_path).expanduser().resolve()) if file_path else None,
+        max_files=max_files,
         force=force,
         reverify=reverify,
         dry_run=dry_run,
     )
-
-    if not dry_run:
-        for target in targets:
-            old = metadata_for_pdf(previous, target.path)
-            new = metadata_for_pdf(metadata_map, target.path)
-            if old != new:
-                library.ingest(target.path, old, new)
+    summary = EnrichmentSummary(
+        **submit(config, dict(action="enrich", yes=yes, options=options), prompt=prompt)
+    )
     table = Table(title="Metadata Enrichment Summary")
     table.add_column("Metric")
     table.add_column("Value", justify="right")
@@ -517,7 +528,9 @@ def serve(config_path: str | None, transport: str | None, no_rerank: bool) -> No
     table.add_column("Item")
     table.add_column("Value")
     table.add_row("Name", "rag-paper")
+    table.add_row("Local imports", "rag-paper index (same OS account)")
     table.add_row("Transport", config.mcp.transport)
+    table.add_row("Server log", Text(str(Path(config.logging.server_path).expanduser().resolve())))
     if config.mcp.endpoint_url is not None:
         try:
             AccessPolicy(config.mcp)
@@ -563,16 +576,8 @@ def search(
 ) -> None:
     """Run a local hybrid search without starting MCP."""
     config = load_app_config(config_path)
-    retriever = HybridRetriever(config)
-    results = retriever.search(
-        query,
-        top_k=top_k,
-        author=author,
-        year=year,
-        tag=tag,
-        file_name=file_name,
-    )
-    for item in [result_to_dict(result) for result in results]:
+    options = dict(query=query, top_k=top_k, author=author, year=year, tag=tag, file_name=file_name)
+    for item in submit(config, dict(action="search", options=options)):
         _print_search_result(item)
 
 
@@ -580,6 +585,8 @@ def _print_search_result(item: dict[str, Any]) -> None:
     metadata = item["metadata"]
     title = metadata.get("title") or metadata.get("file_name") or item["chunk_id"]
     console.print(f"\n[bold]{title}[/bold]")
+    if item.get("exact_match"):
+        console.print(f"exact_match={item['exact_match']}")
     console.print(
         f"chunk_id={item['chunk_id']} score={item['score']:.4f} "
         f"vector={item.get('vector_score')} bm25={item.get('bm25_score')}"
@@ -717,26 +724,6 @@ def _default_datetime_format() -> str:
     except locale.Error:
         pass
     return "%c"
-
-
-def _record_index_update(
-    config: AppConfig,
-    *,
-    command: str,
-    mode: dict[str, Any],
-    duration: float,
-    result: dict[str, Any],
-) -> None:
-    """Persist the outcome of a manual `index` run so the MCP service can surface
-    the most recent update to an AI assistant."""
-    record_index_status(
-        config,
-        command=command,
-        duration_seconds=duration,
-        total_chunks=count_total_chunks(config),
-        mode=mode,
-        result=result,
-    )
 
 
 def _confirm_index_plan(plan: IndexPlan) -> None:

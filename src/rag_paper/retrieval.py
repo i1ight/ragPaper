@@ -17,6 +17,7 @@ from rag_paper.embeddings import build_embedding_provider
 from rag_paper.logging import logger
 from rag_paper.manifest import IndexManifest
 from rag_paper.models import SearchResult
+from rag_paper.ranking import PaperRanking, query_key
 from rag_paper.reranker import RerankerProvider, build_reranker_provider
 from rag_paper.store import ChromaPaperStore
 
@@ -96,6 +97,7 @@ class BM25Corpus:
         self.ids = ids
         self.documents = documents
         self.metadatas = metadatas
+        self.ranking = PaperRanking(ids, documents, metadatas)
         self._tokenized = [tokenize(document) for document in documents]
         self.bm25: BM25Okapi | None = BM25Okapi(self._tokenized) if self._tokenized else None
 
@@ -148,16 +150,21 @@ class HybridRetriever:
         embeddings = build_embedding_provider(config)
         self.store = ChromaPaperStore(config.chroma_dir, config.chroma.collection, embeddings)
         self.config = config
-        self.library = Catalog(config, self.store)
-        self.stats = RetrievalStats(config.stats_path)
-        # The manifest is rewritten on every index/delete/metadata-refresh, so its
-        # mtime is a cheap "the library changed" signal for a long-lived server.
-        self._manifest_path = config.chroma_dir / "index_manifest.json"
-        self._reload_generation: int | None = self._current_generation()
-        self._reload_lock = threading.Lock()
-        self._bm25_corpus: BM25Corpus | None = None
-        self._bm25_corpus_count: int | None = None
-        self._reranker: RerankerProvider | None = build_reranker_provider(config)
+        try:
+            self.library = Catalog(config, self.store)
+            self.stats = RetrievalStats(config.stats_path)
+            # The manifest is rewritten on every index/delete/metadata-refresh, so its
+            # mtime is a cheap "the library changed" signal for a long-lived server.
+            self._manifest_path = config.chroma_dir / "index_manifest.json"
+            self._reload_generation: int | None = self._current_generation()
+            self._reload_lock = threading.Lock()
+            self.resident = False
+            self._bm25_corpus: BM25Corpus | None = None
+            self._bm25_corpus_count: int | None = None
+            self._reranker: RerankerProvider | None = build_reranker_provider(config)
+        except BaseException:
+            self.store.close()
+            raise
 
     def close(self) -> None:
         try:
@@ -167,6 +174,13 @@ class HybridRetriever:
             self._bm25_corpus = None
             self.store.close()
 
+    def invalidate(self) -> None:
+        """Keep the resident Chroma handle and discard even same-size BM25 snapshots."""
+        with self._reload_lock:
+            self._bm25_corpus = None
+            self._bm25_corpus_count = None
+            self._reload_generation = self._current_generation()
+
     def _current_generation(self) -> int | None:
         """Manifest mtime (ns) as a staleness signal; None when no manifest yet."""
         try:
@@ -175,14 +189,7 @@ class HybridRetriever:
             return None
 
     def _refresh_if_stale(self) -> None:
-        """Reload the store and drop the BM25 cache when the manifest changed.
-
-        A long-lived stdio MCP server keeps a PersistentClient and a BM25 index in
-        memory; writes from the CLI indexer (a separate process) are not otherwise
-        visible. Since the manifest is rewritten on every index/delete/metadata
-        refresh, its mtime reliably signals "the library changed." Checked at query
-        entry so the next query transparently reflects CLI updates with no restart.
-        """
+        """Watch the manifest for in-process metadata edits and legacy callers."""
         generation = self._current_generation()
         if generation == self._reload_generation:
             return
@@ -191,7 +198,8 @@ class HybridRetriever:
             generation = self._current_generation()
             if generation == self._reload_generation:
                 return
-            self.store.reload()
+            if not self.resident:
+                self.store.reload()
             self._bm25_corpus = None
             self._bm25_corpus_count = None
             self._reload_generation = generation
@@ -244,13 +252,29 @@ class HybridRetriever:
         vector_results = self._vector_search(
             query, where, author=author, tag=tag, year=year, file_name=file_name
         )
-        bm25_results = self._bm25_search(
-            query, author=author, tag=tag, year=year, file_name=file_name
-        )
+        corpus = self._get_bm25_corpus()
+        filters = dict(author=author, tag=tag, year=year, file_name=file_name)
+        bm25_results = corpus.score(query, top_k=self.config.retrieval.bm25_top_k, **filters)
         merged = self._merge(vector_results, bm25_results)
-        ranked = sorted(merged.values(), key=lambda item: item.score, reverse=True)
-        if self._reranker is not None:
-            ranked = self._rerank(query, ranked)
+        # Resolve identifiers outside both top-k budgets. Only the representative
+        # chunk is pinned, so other passages compete on their own relevance.
+        exact = []
+        key = query_key(query)
+        for i in corpus.ranking.lookup.get(key, ()):
+            meta = corpus.metadatas[i]
+            if metadata_matches(meta, **filters):
+                cid = corpus.ids[i]
+                hit = merged.pop(cid, None)
+                hit = hit or SearchResult(cid, corpus.documents[i], meta, score=0.0)
+                exact.append(replace(hit, exact_match=key[0]))
+        ranked = sorted(
+            merged.values(),
+            key=lambda hit: hit.score * corpus.ranking.weights.get(hit.chunk_id, 1.0),
+            reverse=True,
+        )
+        ranked = exact + ranked
+        if self._reranker is not None and ranked:
+            ranked = self._rerank(query, ranked, corpus.ranking.weights)
         if group_by_paper:
             # Consider the full candidate pool (not just top_k chunks) so highly
             # represented papers don't crowd out breadth.
@@ -263,7 +287,8 @@ class HybridRetriever:
                 "query": query,
                 "top_k": top_k,
                 "group_by_paper": group_by_paper,
-                "reranked": self._reranker is not None,
+                "reranked": any(hit.rerank_score is not None for hit in ranked),
+                "exact_matches": len(exact),
                 "fusion": self.config.retrieval.fusion,
                 "filters": {"author": author, "year": year, "tag": tag, "file_name": file_name},
                 "vector_hits": len(vector_results),
@@ -274,7 +299,9 @@ class HybridRetriever:
         logger.info("retrieval.search", query=query, returned=len(results), filters=where)
         return results
 
-    def _rerank(self, query: str, ranked: list[SearchResult]) -> list[SearchResult]:
+    def _rerank(
+        self, query: str, ranked: list[SearchResult], weights: dict[str, float] | None = None
+    ) -> list[SearchResult]:
         budget = self.config.reranker.top_k
         candidates = ranked[:budget]
         try:
@@ -284,12 +311,28 @@ class HybridRetriever:
         except Exception as exc:  # noqa: BLE001 - reranker unavailable: fall back to fused order
             logger.warning("reranker.failed", error=str(exc))
             return ranked
+        if len(scores) != len(candidates):
+            logger.warning("reranker.incomplete", expected=len(candidates), received=len(scores))
+            return ranked
         reranked = [
             replace(candidate, rerank_score=score) for candidate, score in zip(candidates, scores)
         ]
-        # Relevant (rerank_score=1) first; within a group, keep fused-score order.
-        reranked.sort(key=lambda r: (r.rerank_score or 0.0, r.score), reverse=True)
-        return reranked + ranked[budget:]
+        # Normalize across the rerank window so RRF and linear fusion have
+        # comparable influence. Preserve raw scores for diagnostics.
+        peak = max((r.score for r in candidates), default=0.0) or 1.0
+        weights = weights or {}
+
+        def relevance(hit):
+            blend = 0.6 * (hit.rerank_score or 0.0) + 0.4 * hit.score / peak
+            return blend * weights.get(hit.chunk_id, 1.0)
+
+        # Score pinned hits for diagnostics too. Keep the whole exact prefix
+        # ahead of ordinary passages even when it exceeds the scoring window.
+        scored = reranked + ranked[budget:]
+        pinned = [hit for hit in scored if hit.exact_match]
+        ordinary = [hit for hit in reranked if not hit.exact_match]
+        ordinary.sort(key=relevance, reverse=True)
+        return pinned + ordinary + [hit for hit in ranked[budget:] if not hit.exact_match]
 
     def search_by_metadata(
         self,
@@ -526,9 +569,8 @@ def _chunk_index_key(metadata: dict[str, Any]) -> int:
 def _paper_group_key(metadata: dict[str, Any], chunk_id: str) -> str:
     """Group key for folding chunks by paper.
 
-    Prefer the content ID. For legacy records, prefer DOI so the same paper indexed from two roots (e.g. PublicPapers and a
-    Zotero export) folds into one result instead of appearing twice; fall back to
-    source_path when no DOI is present, and to the chunk id as a last resort.
+    Prefer the content ID. For legacy records, use the DOI to group copies
+    across roots, then fall back to the source path or chunk ID.
     """
     if metadata.get("paper_id"):
         return f"sha256:{metadata['paper_id']}"
@@ -595,6 +637,8 @@ def result_to_dict(result: SearchResult, *, max_text_chars: int | None = None) -
         payload["chunk_count"] = result.chunk_count
     if result.other_chunk_ids is not None:
         payload["other_chunk_ids"] = result.other_chunk_ids
+    if result.exact_match:
+        payload["exact_match"] = result.exact_match
     if result.rerank_score is not None:
         payload["rerank_score"] = result.rerank_score
     return payload

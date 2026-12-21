@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import wraps
 from typing import Any
 from uuid import uuid4
 
@@ -178,7 +179,19 @@ def register_library_tools(mcp: FastMCP, library: Catalog, grant: Permissions):
     if not grant.edits:
         return
 
-    @mcp.tool()
+    def write_tool(fn):
+        @wraps(fn)
+        def guarded(*args, **kwargs):
+            if not library.write_gate.acquire(blocking=False):
+                raise ValueError("Library write in progress. Retry after the current job.")
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                library.write_gate.release()
+
+        return mcp.tool()(guarded)
+
+    @write_tool
     def update_paper_metadata(
         paper_id: str,
         expected_revision: int,
@@ -194,7 +207,7 @@ def register_library_tools(mcp: FastMCP, library: Catalog, grant: Permissions):
             paper_id, expected_revision, updates, clear, reason, dry_run, add_tags, remove_tags
         )
 
-    @mcp.tool()
+    @write_tool
     def batch_update_metadata(edits: list[Edit], dry_run: bool = True) -> dict[str, Any]:
         """Preview or submit up to 100 independent edits. Each result has its own status."""
         if not 1 <= len(edits) <= 100:
@@ -208,7 +221,7 @@ def register_library_tools(mcp: FastMCP, library: Catalog, grant: Permissions):
                 results.append({"paper_id": edit.paper_id, "error": str(exc)})
         return dict(batch=batch, results=results)
 
-    @mcp.tool()
+    @write_tool
     def revert_metadata_change(
         paper_id: str,
         expected_revision: int,
@@ -221,17 +234,17 @@ def register_library_tools(mcp: FastMCP, library: Catalog, grant: Permissions):
             paper_id, expected_revision, undo=change_id, undo_fields=fields, dry_run=dry_run
         )
 
-    @mcp.tool()
+    @write_tool
     def merge_tags(old: str, new: str, dry_run: bool = True) -> dict[str, Any]:
         """Rename or merge an exact label across papers, retaining its old name as an alias."""
         return library.rename(old, new, dry_run)
 
-    @mcp.tool()
+    @write_tool
     def repair_paper_index(paper_id: str) -> dict[str, Any]:
         """Resync canonical metadata and abstract for one paper. Missing body chunks require CLI reindexing."""
         return library.repair(paper_id)
 
-    @mcp.tool()
+    @write_tool
     def retry_library_sync() -> dict[str, bool]:
         """Retry pending SQLite to Chroma updates without changing canonical values."""
         return library.retry()

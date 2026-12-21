@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import time
 from collections.abc import Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
@@ -18,6 +19,7 @@ from starlette.responses import PlainTextResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from rag_paper.config import McpConfig
+from rag_paper.logging import logger
 
 LAN_NETWORKS = tuple(
     ip_network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
@@ -216,6 +218,23 @@ class PaperMCP(FastMCP):
             security.allowed_hosts = sorted(authorities)
             security.allowed_origins = [f"{scheme}://{name}" for name in security.allowed_hosts]
 
+    async def call_tool(self, name, arguments):
+        started = time.monotonic()
+        try:
+            result = await super().call_tool(name, arguments)
+        except Exception as exc:
+            logger.warning(
+                "mcp.tool_failed",
+                tool=name,
+                error=type(exc).__name__,
+                duration_ms=round((time.monotonic() - started) * 1000),
+            )
+            raise
+        logger.info(
+            "mcp.tool_complete", tool=name, duration_ms=round((time.monotonic() - started) * 1000)
+        )
+        return result
+
     def _guarded_app(self, build: Callable[[PaperMCP], Starlette]) -> Starlette:
         policy = AccessPolicy(self.network_config)
         # Separate SDK registries and session stores prevent an SSE POST or HTTP
@@ -265,7 +284,7 @@ class PaperMCP(FastMCP):
             proxy_headers=False,
             ssl_certfile=cfg.tls_certfile,
             ssl_keyfile=cfg.tls_keyfile,
-            log_level=self.settings.log_level.lower(),
+            log_config=None,
             ws="none",
         )
         await uvicorn.Server(settings).serve()

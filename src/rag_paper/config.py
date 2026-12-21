@@ -211,6 +211,10 @@ class LoggingConfig(BaseModel):
     level: str = "INFO"
     json_format: bool = Field(default=True, alias="json")
     stats_path: str = "./rag_paper_data/logs/retrieval_stats.jsonl"
+    timezone: str | None = None
+    server_path: str = Field(default="./rag_paper_data/logs/server.jsonl", min_length=1)
+    max_bytes: int = Field(default=10485760, gt=0)
+    backup_count: int = Field(default=5, ge=1)
 
 
 class AppConfig(BaseModel):
@@ -263,6 +267,7 @@ class AppConfig(BaseModel):
 
         logging_config = dict(normalized.get("logging") or {})
         logging_config.setdefault("stats_path", f"{data_dir}/logs/retrieval_stats.jsonl")
+        logging_config.setdefault("server_path", f"{data_dir}/logs/server.jsonl")
         normalized["logging"] = logging_config
 
         return normalized

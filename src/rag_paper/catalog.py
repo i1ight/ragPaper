@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -41,12 +42,17 @@ CREATE TABLE IF NOT EXISTS reviews(id INTEGER PRIMARY KEY, paper TEXT REFERENCES
  revision INTEGER, patch TEXT, reason TEXT, status TEXT DEFAULT 'pending', created TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS sync_tasks(paper TEXT PRIMARY KEY REFERENCES papers,
  revision INTEGER, error TEXT DEFAULT '', attempts INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS metadata_only_tasks(
+ paper TEXT PRIMARY KEY REFERENCES sync_tasks(paper) ON DELETE CASCADE);
 """
 IDS = ("doi", "arxiv_id", "openalex_id", "patent_id")
 REFS = {"referenced_dois": "doi", "referenced_work_ids": "openalex_id"}
 LISTS = {"authors", "tags", *REFS, "related_work_ids"}
 FIELDS = {
     *IDS,
+    "preprint_year",
+    "arxiv_version",
+    "arxiv_category",
     *LISTS,
     "title",
     "year",
@@ -108,6 +114,7 @@ def delta(before, after):
 class Catalog:
     def __init__(self, config: AppConfig, store: ChromaPaperStore | None = None):
         self.config = config
+        self.write_gate = threading.Lock()
         self.store = store
         self.path = config.chroma_dir / f"{config.chroma.collection}.library.sqlite3"
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -231,6 +238,10 @@ class Catalog:
             db.execute(
                 "INSERT OR REPLACE INTO sync_tasks(paper,revision) VALUES(?,?)", (pid, revision)
             )
+            # REPLACE cascades the previous marker. Keep retries metadata-only
+            # across restarts, without changing existing sync_tasks schemas.
+            if actor == "reparse":
+                db.execute("INSERT INTO metadata_only_tasks(paper) VALUES(?)", (pid,))
         return revision
 
     def register(self, path, pid, meta):
@@ -283,8 +294,14 @@ class Catalog:
                 paths = db.execute("SELECT path FROM files WHERE paper=?", (pid,)).fetchall()
                 if not paths:
                     raise ValueError("No indexed copies")
+                metadata_only = db.execute(
+                    "SELECT 1 FROM metadata_only_tasks WHERE paper=?", (pid,)
+                ).fetchone()
                 for (path,) in paths:
-                    self.project(path, pid, meta)
+                    if metadata_only:
+                        self.project_metadata(path, pid, meta)
+                    else:
+                        self.project(path, pid, meta)
                 manifest = self.config.chroma_dir / "index_manifest.json"
                 if manifest.exists():
                     manifest.touch()
@@ -298,6 +315,18 @@ class Catalog:
                 return False
             db.execute("DELETE FROM sync_tasks WHERE paper=?", (pid,))
             return True
+
+    def project_metadata(self, path, pid, meta):
+        """Patch existing metadata only. Even abstract text and vectors stay intact."""
+        collection = self.store.collection
+        payload = collection.get(where={"source_path": path}, include=["metadatas"])
+        rows = payload["metadatas"]
+        if not any(m.get("chunk_type") != "abstract" for m in rows):
+            raise ValueError("Missing indexed body")
+        if any(m.get("paper_id", pid) != pid for m in rows):
+            raise ValueError("Index content ID mismatch")
+        shared = normalize_metadata({**meta, "paper_id": pid})
+        collection.update(ids=payload["ids"], metadatas=[shared for _ in rows])
 
     def project(self, path, pid, meta):
         from rag_paper.enrichment import _build_abstract_chunk
@@ -391,8 +420,8 @@ class Catalog:
             for k, v in patch.items():
                 if k in LISTS:
                     valid = isinstance(v, list) and all(isinstance(x, str) and x.strip() for x in v)
-                elif k in ("year", "cited_by_count"):
-                    valid = type(v) is int and (k != "year" or 1000 <= v <= 2100)
+                elif k in ("year", "preprint_year", "cited_by_count"):
+                    valid = type(v) is int and (k == "cited_by_count" or 1000 <= v <= 2100)
                 else:
                     valid = isinstance(v, str) and bool(v.strip())
                 if not valid:
@@ -551,7 +580,17 @@ class Catalog:
                     **{
                         k: v
                         for k, v in json.loads(r["metadata"]).items()
-                        if k in {"title", "year", "tags", "authors", *IDS}
+                        if k
+                        in {
+                            "title",
+                            "year",
+                            "tags",
+                            "authors",
+                            "preprint_year",
+                            "arxiv_version",
+                            "arxiv_category",
+                            *IDS,
+                        }
                     },
                 )
                 for r in rows

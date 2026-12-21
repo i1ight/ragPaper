@@ -1,6 +1,6 @@
 ---
 name: rag-paper-query
-description: Search, read, compare and cite papers in a local rag-paper library. Use for updating paper metadata, verifying or filling DOI, authors, venue and year, adding or organizing tags, batch classification and undoing edits via MCP. 适用于本地论文检索、补全或纠正论文信息、批量打标签与标签整理。
+description: Search, read, compare and cite papers in a local rag-paper library. Use for updating paper metadata, verifying or filling DOI, authors, venue and year, adding or organizing tags, batch classification, checking recent imports and undoing edits via MCP. 适用于本地论文检索、补全或纠正论文信息、批量打标签、标签整理和核对热更新结果。
 ---
 
 # rag-paper-query
@@ -11,11 +11,19 @@ Keep search, audits, proposals and previews read-only. When the user asks to app
 
 ## Find and read papers
 
+- For a known paper, pass the complete title, DOI or arXiv ID to `search_papers`. Check `exact_match` and follow the returned order. Individual fusion and reranker scores omit final ranking adjustments. Verify the version before editing. Keep `preprint_year` separate from publication `year`.
 - For a topic, use `search_papers(query=..., group_by_paper=true, max_text_chars=600)`. For author, year, file or tag filters use `search_by_metadata`. Use `show_indexed_paper(selector=...)` for fuzzy title, filename or DOI lookup. Inspect all plausible matches.
 - For a catalog inventory, use `list_papers` (distinct hashes). `list_indexed_papers` counts indexed files and may include copies. For recent imports use `get_index_status` and inspect `result.updated_papers`. Check for a truncated list and metadata-only runs before claiming complete coverage.
 - Follow `metadata.paper_id` from search hits or `paper_id` from catalog records. Use `get_paper` for the current metadata and revision. Prefer full SHA-256 IDs for writes. A unique prefix of at least eight hex digits works. Multiple paths may share one ID. A shared DOI, similar title or filename alone cannot establish identity.
 - Read targeted evidence with `get_paper_outline`, `read_paper` (1-based pages, section or keyword), `get_chunk`, `get_chunk_neighbors` or `export_context`. Use `compare_papers` for up to ten IDs and `get_citation_graph` or `get_paper_citations` for references. For original PDFs use `get_paper_pdf` when available.
 - Cite the title or filename, verified DOI when available, and page or chunk for specific claims. Distinguish source evidence from inference. Report incomplete searches or unresolved identities.
+
+## Work with live imports
+
+- An MCP edit or PDF grant never authorizes importing, deleting or opening arbitrary server paths. Keep remote agents on MCP. Do not use shell access or the local control channel to bypass a missing tool or grant.
+- For an explicitly requested local import with authorized shell access on the server host, use the operator's configuration and account. Run `rag-paper index --config ./config.yaml --file "papers/1706.03762.pdf"` for one configured PDF. Omit `--file` only for a requested directory scan. Use `--only-new` for new paths, since it skips replaced files. The CLI selects the active server or operates offline. Never open the same Chroma directory from another OS or start a second server.
+- After completion, check `get_index_status` and search again in the existing session. Match the filename and verify the current `paper_id` before editing. A replacement can change the hash and invalidate an earlier revision. A disconnected CLI may leave an import running. Check status before retrying.
+- If a write reports a busy library, wait for the import to finish, then reread the target and preview again. If identity changed, confirm that the replacement still falls within the user's requested scope. Keep local paths and credentials out of replies, edit reasons and examples.
 
 ## Update metadata and tags
 
@@ -82,6 +90,8 @@ For multiple papers, use `batch_update_metadata` with 1–100 independent edits 
 
 ## Older or read-only installations
 
-If MCP is unavailable, use the equivalent local library only after checking the configuration. Read-only CLI options include `rag-paper list-indexed-papers`, `rag-paper show-indexed-paper "selector"` and `rag-paper search "query" --top-k 8`. For explicit local Python retrieval, use `HybridRetriever(load_config("./config.yaml"))` from `rag_paper.retrieval` and `rag_paper.config`.
+For authorized local catalog maintenance, use `rag-paper library quality` for read-only diagnostics and `rag-paper library reparse --limit 20` to preview local PDF repairs. Use the same scope with `--apply` only when authorized to write. This preserves vectors and skips pending reviews and sync tasks. Review individual outcomes and verify with `quality`. These are local CLI operations.
+
+If MCP is unavailable, use a local CLI only when the user has authorized local access and the target library is verified. Read-only CLI options include `rag-paper list-indexed-papers`, `rag-paper show-indexed-paper "selector"` and `rag-paper search "query" --top-k 8`.
 
 If edit tools or managed IDs are missing, report the limitation and provide proposed changes with evidence. Check deployment, migration and `mcp.allow_edits`. Do not bypass locks or review by directly editing SQLite, Chroma or legacy JSON.

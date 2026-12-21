@@ -232,19 +232,19 @@ def test_group_by_paper_folds_same_doi_different_paths() -> None:
             chunk_id="a1",
             text="t",
             score=0.9,
-            metadata={"source_path": "/PublicPapers/seed.pdf", "doi": "10.1/seed"},
+            metadata={"source_path": "/library-a/seed.pdf", "doi": "10.1/seed"},
         ),
         SearchResult(
             chunk_id="b1",
             text="t",
             score=0.8,
-            metadata={"source_path": "/Zotero/seed.pdf", "doi": "10.1/seed"},
+            metadata={"source_path": "/library-b/seed.pdf", "doi": "10.1/seed"},
         ),
         SearchResult(
             chunk_id="c1",
             text="t",
             score=0.7,
-            metadata={"source_path": "/PublicPapers/other.pdf", "doi": "10.1/other"},
+            metadata={"source_path": "/library-a/other.pdf", "doi": "10.1/other"},
         ),
     ]
     grouped = _group_by_paper(ranked, top_k=10)

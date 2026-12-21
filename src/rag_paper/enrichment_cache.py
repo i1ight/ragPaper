@@ -13,6 +13,13 @@ class MetadataEnrichmentCache:
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.connection = sqlite3.connect(self.path)
+        try:
+            self._initialize()
+        except BaseException:
+            self.connection.close()
+            raise
+
+    def _initialize(self):
         self.connection.execute(
             """
             CREATE TABLE IF NOT EXISTS metadata_cache (

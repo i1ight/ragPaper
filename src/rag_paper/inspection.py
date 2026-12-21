@@ -8,7 +8,7 @@ from typing import Any
 
 from rag_paper.config import AppConfig
 from rag_paper.manifest import IndexManifest
-from rag_paper.store import close_chroma_client, open_chroma_collection
+from rag_paper.store import ChromaPaperStore, close_chroma_client, open_chroma_collection
 from rag_paper.title_quality import best_title
 
 
@@ -47,14 +47,19 @@ class DeleteIndexedPapersSummary:
 
 
 class ChromaInspector:
-    def __init__(self, config: AppConfig) -> None:
+    def __init__(self, config: AppConfig, store: ChromaPaperStore | None = None) -> None:
         self.config = config
+        if store is not None:
+            self.client = None
+            self.collection = store.collection
+            return
         self.client, self.collection = open_chroma_collection(
             config.chroma_dir, config.chroma.collection
         )
 
     def close(self) -> None:
-        close_chroma_client(self.client)
+        if self.client is not None:
+            close_chroma_client(self.client)
 
     def summarize(self, *, limit: int | None = None) -> IndexedLibrarySummary:
         payload = self.collection.get(include=["metadatas"])

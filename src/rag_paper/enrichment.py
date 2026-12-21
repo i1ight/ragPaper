@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import ExitStack, closing, contextmanager
+
 import hashlib
 import json
 import re
@@ -289,7 +291,7 @@ def enrich_metadata(
         )
     finally:
         if store is not None:
-            store.client.close()
+            store.close()
     if not dry_run:
         save_paper_metadata(config.metadata_path, metadata_map)
     return summary
@@ -311,8 +313,6 @@ def enrich_targets(
     if metadata_map is None:
         metadata_map = load_paper_metadata(config.metadata_path)
 
-    clients = _build_provider_clients(config.metadata_enrichment)
-    cache = MetadataEnrichmentCache(config.metadata_cache_path)
     checked_files = 0
     updated_files = 0
     skipped_files = 0
@@ -320,7 +320,7 @@ def enrich_targets(
     cleared_files = 0
     low_confidence_files = 0
 
-    try:
+    with provider_session(config) as (clients, cache):
         try:
             for target in targets:
                 if on_target:
@@ -424,10 +424,6 @@ def enrich_targets(
                 )
         except KeyboardInterrupt:
             logger.warning("metadata.interrupted", updated_files=updated_files)
-    finally:
-        for client in clients.values():
-            client.close()
-        cache.close()
 
     if not dry_run:
         save_paper_metadata(config.metadata_path, metadata_map)
@@ -496,12 +492,26 @@ def _build_provider_clients(
     config: MetadataEnrichmentConfig,
 ) -> dict[MetadataProviderName, CrossRefClient | OpenAlexClient]:
     clients: dict[MetadataProviderName, CrossRefClient | OpenAlexClient] = {}
-    for provider in _provider_order(config):
-        if provider == "crossref":
-            clients[provider] = CrossRefClient(config)
-        elif provider == "openalex":
-            clients[provider] = OpenAlexClient(config)
+    with ExitStack() as pending:
+        for provider in _provider_order(config):
+            if provider == "crossref":
+                clients[provider] = pending.enter_context(closing(CrossRefClient(config)))
+            elif provider == "openalex":
+                clients[provider] = pending.enter_context(closing(OpenAlexClient(config)))
+        pending.pop_all()
     return clients
+
+
+@contextmanager
+def provider_session(config: AppConfig):
+    with ExitStack() as resources:
+        clients = _build_provider_clients(config.metadata_enrichment)
+        for client in clients.values():
+            resources.callback(client.close)
+        cache = resources.enter_context(
+            closing(MetadataEnrichmentCache(config.metadata_cache_path))
+        )
+        yield clients, cache
 
 
 def _provider_order(config: MetadataEnrichmentConfig) -> list[MetadataProviderName]:

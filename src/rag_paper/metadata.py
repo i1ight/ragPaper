@@ -18,11 +18,15 @@ def load_paper_metadata(path: Path) -> dict[str, dict[str, Any]]:
 
 
 def save_paper_metadata(path: Path, metadata: dict[str, dict[str, Any]]) -> None:
+    save_json_atomic(path, metadata)
+
+
+def save_json_atomic(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False)
     try:
         with temp:
-            json.dump(metadata, temp, indent=2, ensure_ascii=False)
+            json.dump(data, temp, indent=2, ensure_ascii=False)
             temp.write("\n")
         os.replace(temp.name, path)
     finally:

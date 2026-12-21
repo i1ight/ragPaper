@@ -3,13 +3,13 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from collections.abc import Callable
+from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from traceback import format_exception_only
 from typing import Any
 
-import chromadb
 
 from rag_paper.catalog import FIELDS, Catalog
 from rag_paper.chunking import chunk_document
@@ -17,9 +17,17 @@ from rag_paper.config import AppConfig
 from rag_paper.embeddings import build_embedding_provider
 from rag_paper.logging import logger
 from rag_paper.manifest import IndexManifest, file_sha256
-from rag_paper.metadata import metadata_for_pdf
+from rag_paper.metadata import metadata_for_pdf, save_json_atomic
 from rag_paper.pdf import extract_pdf_text
-from rag_paper.store import ChromaPaperStore, normalize_metadata
+from rag_paper.store import (
+    ChromaPaperStore,
+    normalize_metadata,
+    close_chroma_client,
+    open_chroma_collection,
+)
+
+
+INDEX_LOG_ROWS = 5
 
 
 @dataclass(frozen=True)
@@ -30,6 +38,7 @@ class IndexProgress:
     total: int
     embedded: int = 0
     chunks: int = 0
+    log_lines: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -125,8 +134,15 @@ def discover_pdfs(
 
     marker = skip_marker_file.strip()
     pdfs: list[Path] = []
+    resolved_root = pdf_dir.resolve()
+    visited: set[Path] = set()
 
     def walk(directory: Path) -> None:
+        # Windows junctions can leave the root or loop back to an ancestor.
+        resolved = directory.resolve()
+        if resolved in visited or not resolved.is_relative_to(resolved_root):
+            return
+        visited.add(resolved)
         if marker and (directory / marker).exists():
             marker_path = directory / marker
             if skip_marker_hits is not None:
@@ -142,6 +158,8 @@ def discover_pdfs(
             return
 
         for path in sorted(directory.iterdir()):
+            if path.is_symlink():
+                continue
             if path.is_dir():
                 walk(path)
             elif path.is_file() and path.suffix.lower() == ".pdf":
@@ -342,6 +360,9 @@ def clear_index_failure(path: Path, pdf_path: Path) -> None:
 def run_indexing(
     config: AppConfig,
     *,
+    store: ChromaPaperStore | None = None,
+    restrict_roots: bool = False,
+    skip_enrichment: bool = False,
     force: bool = False,
     file_path: str | None = None,
     only_new: bool = False,
@@ -355,9 +376,17 @@ def run_indexing(
     library = Catalog(config)
     metadata_map = library.metadata_map()
 
+    def candidate_for(path):
+        for group in config.papers:
+            for raw in group.root_paths:
+                root = Path(raw).expanduser().resolve()
+                if path.is_relative_to(root):
+                    return PdfCandidate(path=path, root_path=root, tags=tuple(group.tags))
+        return PdfCandidate(path=path, root_path=path.parent, tags=())
+
     if retry_failed:
         candidates = [
-            PdfCandidate(path=path, root_path=path.parent, tags=())
+            candidate_for(path.resolve())
             for path in load_failed_index_paths(config.index_failed_path)
             if path.exists() and path.suffix.lower() == ".pdf"
         ]
@@ -369,20 +398,26 @@ def run_indexing(
         if not pdf_path.is_file() or pdf_path.suffix.lower() != ".pdf":
             raise ValueError(f"Only .pdf files can be indexed: {pdf_path}")
         skip_marker_hits = find_skip_markers_for_file(config, pdf_path)
-        candidates = [PdfCandidate(path=pdf_path, root_path=pdf_path.parent, tags=())]
+        candidates = [candidate_for(pdf_path)]
     else:
         skip_marker_hits = []
         candidates = discover_configured_pdfs(config, skip_marker_hits=skip_marker_hits)
 
+    if restrict_roots:
+        # Revalidate every source, including retry logs and resolved symlinks.
+        roots = config.paper_dirs
+        for candidate in candidates:
+            if not any(candidate.path.resolve().is_relative_to(root) for root in roots):
+                raise ValueError("PDF must be inside a configured paper root.")
     if skip_marker_hits and confirm_skip_markers is not None:
         confirm_skip_markers(tuple(skip_marker_hits))
 
-    embeddings = None
+    embeddings = store.embeddings if store is not None else None
     duplicate_files = 0
     if config.dedup.enabled:
         from rag_paper.dedup import filter_duplicate_candidates
 
-        if config.dedup.semantic_enabled:
+        if config.dedup.semantic_enabled and embeddings is None:
             embeddings = build_embedding_provider(config)
         original_candidate_count = len(candidates)
         candidates, duplicate_pairs = filter_duplicate_candidates(
@@ -416,10 +451,44 @@ def run_indexing(
             duplicate_files=duplicate_files,
         )
 
-    if embeddings is None:
-        embeddings = build_embedding_provider(config)
-    store = ChromaPaperStore(config.chroma_dir, config.chroma.collection, embeddings)
+    with ExitStack() as resources:
+        if store is None:
+            if embeddings is None:
+                embeddings = build_embedding_provider(config)
+            store = resources.enter_context(
+                closing(ChromaPaperStore(config.chroma_dir, config.chroma.collection, embeddings))
+            )
+        return _index_targets(
+            config,
+            library,
+            store,
+            metadata_map,
+            manifest,
+            targets,
+            skipped_files,
+            duplicate_files,
+            force,
+            only_new,
+            on_progress,
+            skip_enrichment=skip_enrichment,
+        )
 
+
+def _index_targets(
+    config,
+    library,
+    store,
+    metadata_map,
+    manifest,
+    targets,
+    skipped_files,
+    duplicate_files,
+    force,
+    only_new,
+    on_progress,
+    *,
+    skip_enrichment: bool,
+):
     library.store = store
     base_metadata = {}
     indexed_files = 0
@@ -469,8 +538,8 @@ def run_indexing(
                 document = extract_pdf_text(pdf_path, extra_metadata=extra_metadata)
                 if not document.text:
                     skipped_files += 1
-                    report("Empty PDF", finished=True)
                     logger.warning("index.empty_pdf_text", file=str(pdf_path))
+                    report("Empty PDF", finished=True)
                     continue
 
                 chunks = chunk_document(
@@ -505,15 +574,15 @@ def run_indexing(
                 clear_index_failure(config.index_failed_path, pdf_path)
             except Exception as exc:
                 skipped_files += 1
-                report("Failed", finished=True)
                 record_index_failure(config.index_failed_path, pdf_path, exc)
                 logger.warning("index.file_failed", file=str(pdf_path), error=str(exc))
+                report("Failed", finished=True)
                 continue
 
             indexed_files += 1
             indexed_chunks += len(chunks)
             indexed_paper_tuples.append((pdf_path, len(chunks)))
-            if config.metadata_enrichment.enabled:
+            if config.metadata_enrichment.enabled and not skip_enrichment:
                 from rag_paper.enrichment import enrich_targets, target_from_document
 
                 enrichment_target = target_from_document(pdf_path, document.metadata, document.text)
@@ -536,7 +605,6 @@ def run_indexing(
                 elif config.metadata_enrichment.timing == "after_index":
                     post_index_enrichment_targets.append((enrichment_target, pdf_path, chunks))
 
-            report("Processed", len(chunks), len(chunks), finished=True)
             logger.info(
                 "index.file_complete",
                 file=str(pdf_path),
@@ -544,6 +612,7 @@ def run_indexing(
                 force=force,
                 only_new=only_new,
             )
+            report("Processed", len(chunks), len(chunks), finished=True)
     except KeyboardInterrupt:
         post_index_enrichment_targets.clear()
         manifest.save()
@@ -604,16 +673,24 @@ def refresh_chunk_metadata(
     config: AppConfig,
     *,
     metadata_map: dict[str, dict[str, Any]] | None = None,
+    store: ChromaPaperStore | None = None,
+    on_progress: Callable[[IndexProgress], None] | None = None,
 ) -> RefreshSummary:
     """Reproject canonical metadata or apply explicit patches. Reuse body vectors."""
-    library = Catalog(config)
+    library = Catalog(config, store)
     if metadata_map is None:
         metadata_map = library.metadata_map()
 
-    client = chromadb.PersistentClient(path=str(config.chroma_dir))
-    collection = client.get_or_create_collection(
-        name=config.chroma.collection, metadata={"hnsw:space": "cosine"}
-    )
+    with ExitStack() as resources:
+        if store is None:
+            client, collection = open_chroma_collection(config.chroma_dir, config.chroma.collection)
+            resources.callback(close_chroma_client, client)
+        else:
+            collection = store.collection
+        return _refresh_metadata(config, library, collection, metadata_map, resources, on_progress)
+
+
+def _refresh_metadata(config, library, collection, metadata_map, resources, on_progress):
     payload = collection.get(include=["metadatas"])
 
     groups: dict[str, list[tuple[str, dict[str, Any]]]] = defaultdict(list)
@@ -627,7 +704,9 @@ def refresh_chunk_metadata(
     chunks_updated = 0
     skipped_papers = 0
     updated_papers: list[dict[str, Any]] = []
-    for source_path, items in groups.items():
+    for position, (source_path, items) in enumerate(groups.items()):
+        if on_progress:
+            on_progress(IndexProgress("Syncing", Path(source_path).name, position, len(groups)))
         entry = metadata_for_pdf(metadata_map, Path(source_path))
         with library.db() as db:
             managed = db.execute(
@@ -635,8 +714,14 @@ def refresh_chunk_metadata(
             ).fetchone()
         if managed and entry:
             if library.store is None:
-                library.store = ChromaPaperStore(
-                    config.chroma_dir, config.chroma.collection, build_embedding_provider(config)
+                library.store = resources.enter_context(
+                    closing(
+                        ChromaPaperStore(
+                            config.chroma_dir,
+                            config.chroma.collection,
+                            build_embedding_provider(config),
+                        )
+                    )
                 )
             previous = json.loads(managed[0])
             # Compatibility import is a patch. Explicit nulls clear fields.
@@ -678,6 +763,8 @@ def refresh_chunk_metadata(
             }
         )
 
+    if on_progress:
+        on_progress(IndexProgress("Syncing", "", len(groups), len(groups)))
     logger.info(
         "index.metadata_refresh",
         papers=papers,
@@ -700,11 +787,11 @@ def refresh_chunk_metadata(
 def count_total_chunks(config: AppConfig) -> int | None:
     """Best-effort total chunk count in the collection (None if Chroma unavailable)."""
     try:
-        client = chromadb.PersistentClient(path=str(config.chroma_dir))
-        collection = client.get_or_create_collection(
-            name=config.chroma.collection, metadata={"hnsw:space": "cosine"}
-        )
-        return int(collection.count())
+        client, collection = open_chroma_collection(config.chroma_dir, config.chroma.collection)
+        try:
+            return int(collection.count())
+        finally:
+            close_chroma_client(client)
     except Exception as exc:  # noqa: BLE001 - status recording must never break indexing
         logger.warning("index.status_count_failed", error=str(exc))
         return None
@@ -749,10 +836,7 @@ def record_index_status(
 
     history.insert(0, record)
     del history[max_history:]
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as f:
-        json.dump(history, f, indent=2, ensure_ascii=False)
-        f.write("\n")
+    save_json_atomic(path, history)
     return record
 
 

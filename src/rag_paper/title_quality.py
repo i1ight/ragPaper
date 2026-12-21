@@ -139,6 +139,27 @@ TITLE_LINE_MIN = 12
 TITLE_LINE_MAX = 200
 
 
+def join_title_lines(lines) -> str:
+    """Join typeset continuations without breaking compounds such as Multi-Agent."""
+    result = ""
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            continue
+        if result.endswith(("-", "\u00ad", "‐")) and line[0].isalpha():
+            left = result[:-1].split()[-1] if result[:-1].strip() else ""
+            # A capitalized second word or acronym often denotes a real compound.
+            keep = result[-1] != "\u00ad" and (
+                (line[0].isupper() and not line.split()[0].isupper())
+                or (left.isupper() and line[0].islower())
+                or left.casefold() in {"multi", "cross", "self", "real", "end", "zero", "few"}
+            )
+            result = result[:-1] + ("-" if keep else "") + line
+        else:
+            result = (result + " " + line).strip()
+    return result
+
+
 def pick_title_line(lines, *, file_name: str = "") -> str:
     """Pick the most title-like line from the top of a document.
 
@@ -153,7 +174,8 @@ def pick_title_line(lines, *, file_name: str = "") -> str:
     wrong association.
     """
     seen = 0
-    for raw in lines:
+    iterator = iter(lines)
+    for raw in iterator:
         line = clean_title(raw)
         if not line or line.startswith("[Page "):
             continue
@@ -161,6 +183,15 @@ def pick_title_line(lines, *, file_name: str = "") -> str:
         if seen > TITLE_SCAN_LINES:
             break
         if _looks_like_title(line):
+            while line.endswith(("-", "\u00ad", "‐")) and seen < TITLE_SCAN_LINES:
+                continuation = clean_title(next(iterator, ""))
+                seen += 1
+                if not continuation or SECTION_HEADER_RE.match(continuation):
+                    break
+                joined = join_title_lines([line, continuation])
+                if not is_trusted_title(joined):
+                    break
+                line = joined
             return line
     return title_from_file_name(file_name) if file_name else ""
 

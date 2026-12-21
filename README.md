@@ -4,10 +4,10 @@
 
 **Search your PDFs and Zotero library from the terminal. Give Codex and Claude Code access to the same papers, citations and metadata.**
 
-[简体中文](README.zh-CN.md) · [Quick start](#quick-start) · [Upgrade](#upgrade-an-existing-library) · [Connect an agent](#connect-an-agent) · [CLI reference](#cli-reference)
+[简体中文](README.zh-CN.md) · [Quick start](#quick-start) · [Live imports](#live-imports) · [Catalog maintenance](#catalog-quality-and-batch-reparsing) · [Connect an agent](#connect-an-agent) · [CLI reference](#cli-reference)
 
 <p>
-  <a href="pyproject.toml"><kbd>v0.3.1</kbd></a> &nbsp;
+  <a href="pyproject.toml"><kbd>v1.0.1</kbd></a> &nbsp;
   <a href="LICENSE"><kbd>MIT License</kbd></a> &nbsp;
   <a href="pyproject.toml"><kbd>Python 3.10+</kbd></a> &nbsp;
   <kbd>SQLite + Chroma</kbd> &nbsp; <kbd>MCP</kbd>
@@ -29,7 +29,7 @@ Point rag-paper at a PDF folder, run `rag-paper index`, then search from the ter
 
 ## Quick start
 
-Already have an index? [Upgrade your library first](#upgrade-an-existing-library). For a new installation, start with Git, Python 3.10+ and a running Ollama server.
+Start with Git, Python 3.10+ and a running Ollama server.
 
 ### 1. Install
 
@@ -51,7 +51,7 @@ ollama pull dengcao/Qwen3-Reranker-4B:Q5_K_M
 rag-paper init-config
 ```
 
-**Use YAML for new installations.** `rag-paper init-config` creates `config.yaml` by default. This guide uses [config.example.yaml](config.example.yaml) as its single reference for settings and defaults. If you already have a `config.json`, keep using it without running `init-config` again.
+`rag-paper init-config` creates `config.yaml` by default. See [config.example.yaml](config.example.yaml) for all settings and defaults.
 
 ### 2. Choose your PDF folders
 
@@ -62,7 +62,7 @@ data_dir: ./rag_paper_data
 papers:
   - root_path: [./papers]
     tags: [Local]
-  - root_path: ['F:/Zotero/Database/storage']
+  - root_path: [./zotero/storage]
     tags: [Zotero]
     skip_marker_file: .noindex
 metadata_enrichment:
@@ -72,7 +72,7 @@ mcp:
   allow_pdf: true
 ```
 
-**Optional JSON migration.** Existing JSON still works. After upgrading, run `rag-paper init-config --from-json ./config.json --path ./config.yaml` to export the effective settings. Existing files are never overwritten. The CLI discovers `config.yaml`, `config.yml` or `config.json` in the working directory. If several exist, pass `--config ./config.yaml` to each command or move the old file to a secure backup after verification.
+The CLI detects `config.yaml`, `config.yml` or `config.json` in the working directory. If several exist, select one with `--config ./config.yaml`.
 
 **Privacy.** The generated defaults query CrossRef and OpenAlex by DOI or title. The example above disables external enrichment. A bulk scan skips any directory containing the configured marker and its descendants. Adding a marker does not remove existing indexed text. Explicit `--file` imports can override the marker warning.
 
@@ -91,70 +91,112 @@ Download the four papers shown above from arXiv. [ResNet](https://arxiv.org/abs/
 
 **PDFs** counts processed files in the current plan. **Chunks** tracks completed embeddings for the current document. Unchanged files stay out of the plan. Empty and failed files count as processed, so check the final summary for successful imports. Use `--yes` to skip prompts and `--no-progress` to hide the bars. The live display writes to stderr and turns off automatically when stderr is not interactive.
 
-## Upgrade an existing library
+Interactive terminals reserve five lines below the progress bars. New messages scroll in from the bottom during offline imports, live imports and `--update-metadata-only`. Use `--no-progress` to disable the panel. Full live import logs stay on the server.
 
-For installations with `paper_metadata.json`, Chroma and `index_manifest.json`, the migration **reuses body embeddings**. You can skip a full `index --force`. Changed abstracts may need a separate embedding.
+`metadata.title_similarity_below_threshold` is informational. If Crossref returns a title similarity of 0.576 against a threshold of 0.6, ragPaper skips that candidate and tries OpenAlex by default. The text index remains available. Check the original PDF before adding a DOI manually.
 
-### 1. Stop writers and back up the library
+### Find a paper by title or identifier
 
-Stop MCP, scheduled imports and any other writers. Activate your existing virtual environment from the original project directory. These commands assume default paths. Include any separately configured metadata and database locations in the backup. Keep the original PDFs and folder layout available.
-
-<details>
-<summary>Windows PowerShell</summary>
-
-```powershell
-$backup = Join-Path .. ("rag-paper-backup-" + (Get-Date -Format yyyyMMdd-HHmmss))
-New-Item -ItemType Directory -Path $backup
-Copy-Item -Path .\config.json, .\rag_paper_data -Destination $backup -Recurse -ErrorAction Stop
-git rev-parse HEAD | Set-Content (Join-Path $backup "revision.txt")
-```
-
-</details>
-
-<details>
-<summary>Linux / macOS</summary>
+Search with a full title, DOI or arXiv ID. The CLI and MCP `search_papers` put the first body chunk of each matching paper first and mark the match type with `exact_match`. Year, author, tag and filename filters still apply.
 
 ```bash
-backup="../rag-paper-backup-$(date +%Y%m%d-%H%M%S)"
-mkdir "$backup" && cp -R config.json rag_paper_data "$backup/"
-git rev-parse HEAD > "$backup/revision.txt"
+rag-paper search "Attention Is All You Need" --top-k 1
+rag-paper search "arXiv:1706.03762" --top-k 1
+rag-paper search "10.48550/arXiv.1706.03762" --top-k 1
 ```
 
-</details>
+Exact DOI lookup requires a recorded DOI. During import, rag-paper joins split title words and extracts `arxiv_id`, `arxiv_version` and the first submission year (`preprint_year`) from a first-page stamp or filename when available. The stamp can also provide `arxiv_category`. The `--year` filter uses the publication year (`year`) independently.
 
-### 2. Update the package and preview migration
+Other candidates use vector and BM25 fusion. Within the rerank window, the model contributes 60% and normalized fusion contributes 40%. First-page and abstract passages get a boost. References receive less weight and remain searchable. Follow the returned order. The `score` and `rerank_score` fields report individual stages.
 
-Verify the backup first. For a Git installation, preserve any local changes shown by `git status` before pulling the release. The commands below use your existing `config.json`. **Library migration does not require converting your configuration to YAML.** Update `--config` after switching to YAML.
+### Import a patent PDF
+
+Replace the sample path with a patent in your configured directory. Skip Crossref and OpenAlex for this import to avoid assigning a paper DOI by mistake.
 
 ```bash
-git status --short
-git pull --ff-only
-python -m pip install --upgrade -e .
-rag-paper library migrate --config ./config.json
+rag-paper index --file "papers/CN123456789B.pdf" --skip-enrichment
 ```
 
-Use the original working directory, Chroma collection, embedding model and file paths on a host that can read the PDFs. The preview compares each PDF's SHA-256 with its manifest entry. Inspect `eligible` and `skipped`. If you unexpectedly see zero eligible files, check paths and collection settings before continuing.
+Patents with a text layer are searchable. For some Chinese invention patents with `(54)发明名称` on the first page, ragPaper attempts to extract the title, inventors and year, and reads `patent_id` from filenames such as `CN123456789B.pdf`. Review other layouts manually. Run OCR on image-only scans first. This flag applies only to this import and preserves existing metadata.
 
-### 3. Apply and verify
+## Live imports
+
+**Keep the server running and run `rag-paper index` in a second terminal.** Copy PDFs into a configured paper directory and start the import manually. There is no directory watcher. Once an import succeeds, connected agents can find the new content on the next `search_papers` call and inspect the latest run with `get_index_status`.
+
+**Terminal A** — Start the server. Skip this step if a server is already running, including over stdio.
 
 ```bash
-rag-paper library migrate --apply --config ./config.json
-rag-paper library audit --config ./config.json
-rag-paper list-indexed-papers --compact --config ./config.json
+rag-paper serve --config ./config.yaml
 ```
 
-| Result | Next step |
+**Terminal B** — Use the same OS, account, working directory and configuration. Choose one import command.
+
+```bash
+# Scan new and modified PDFs
+rag-paper index --config ./config.yaml
+
+# Only add new paths, skipping replacements at existing paths
+rag-paper index --config ./config.yaml --only-new
+
+# Import or refresh one PDF. Append --force to rebuild it
+rag-paper index --config ./config.yaml --file "papers/1706.03762.pdf"
+
+# Retry failed files or refresh metadata while reusing body vectors
+rag-paper index --config ./config.yaml --retry-failed
+rag-paper index --config ./config.yaml --update-metadata-only
+```
+
+Confirm the plan in terminal B and watch PDF and chunk progress from the server. Use `--yes` to skip confirmation or `--no-progress` to hide the bars. Check the result immediately.
+
+```bash
+rag-paper list-indexed-papers --config ./config.yaml --compact
+rag-paper search "scaled dot-product attention" --config ./config.yaml --top-k 5
+```
+
+| Situation | Behavior |
 | --- | --- |
-| `skipped` or a `legacy` row | Check for moved files, changed contents or missing manifest entries. Reindex individual files with `rag-paper index --file "papers/1706.03762.pdf" --force` if needed. |
-| Nonempty `pending` | Check Ollama, disk space and database access. Run `rag-paper library retry` and audit again. |
-| Nonzero `inconsistent_chunks` | Check unmigrated files and failed jobs. Refresh managed metadata with `rag-paper index --update-metadata-only`. |
-| Nonempty `conflicts` | Verify titles, authors and identifiers against the first pages before merging records. |
+| Server stopped | The CLI obtains the library lock, accesses the local database directly and releases the lock when done. |
+| Server running | The CLI prints `Using the running rag-paper server.` The server uses its active configuration, database handles and retrieval cache. Online imports must stay within configured paper roots. |
+| Concurrent tasks | Each Chroma directory supports one server and one local task at a time. MCP searches remain available during import. Retry conflicting writes after the job finishes. |
+| Connection lost | A started import may continue. The CLI never replays the request or switches to direct writes. Check index status before retrying. |
 
-Restart the server and refresh tool discovery. Future backups should include the entire data directory, including `<collection>.library.sqlite3` inside the Chroma directory. To roll back, stop writers, keep the migrated folder aside and restore the recorded Git revision, old configuration and matching data backup together.
+**Local access** — The CLI uses the account's private `.rag-paper-run` directory under `%LOCALAPPDATA%` on Windows or the home directory on Linux and macOS. It needs no admin port or MCP Bearer token. MCP editing and download grants do not allow imports. Programs with shell access as the server user can administer the library. Keep untrusted agents out of that account.
+
+**Windows + WSL2** — For a Windows server, run imports in a second Windows PowerShell window. Agents in WSL2 or other VMs can continue to search over MCP. Avoid opening the same Chroma data directory directly from multiple operating systems.
+
+## Catalog quality and batch reparsing
+
+Run these local commands on the server machine. The running server handles them when available. Otherwise the CLI opens the library directly. Neither command is exposed over MCP.
+
+### Check metadata
+
+`quality` checks the SQLite catalog without changing records, counting each indexed PDF hash once. It flags missing titles, authors, publication years and DOIs, possible title truncation, invalid years or identifiers, shared DOIs, pending reviews and pending syncs. These are review hints. Preprints may lack a publication year or DOI. Records with patent IDs do not require a DOI.
+
+```bash
+rag-paper library quality
+rag-paper library quality --output quality.json
+```
+
+The report includes `checked`, `flagged` and per-issue `counts`. A paper may have several issues. Use a new filename for `--output` and keep the report private.
+
+### Reparse PDF first pages
+
+Preview changes for 20 papers and check the differences before adding `--apply`. Omit the limit for the entire library. Both commands accept `--offset` and `--limit` in SHA-256 order, or `--paper-id` with a full ID or a unique prefix of at least eight characters.
+
+```bash
+rag-paper library reparse --limit 20
+rag-paper library reparse --limit 20 --apply
+rag-paper library reparse --fields title,year,arxiv_id,preprint_year --output preview.json
+rag-paper library quality
+```
+
+The default fields are `title`, `authors`, `year`, `arxiv_id`, `arxiv_version`, `arxiv_category`, `preprint_year` and `patent_id`. The parser verifies the PDF hash and uses the first page and document properties to fill gaps and repair identifiable truncated titles. It preserves locked fields, agent and reviewer changes, tags and DOIs. Papers awaiting review or sync are skipped. There are no online enrichment requests.
+
+**No re-embedding.** Only SQLite and Chroma metadata change. Body and abstract text, chunk IDs and vectors stay intact, including any old title inside the abstract text. Inspect `failed`, `skipped` and `sync_pending` entries. Use `rag-paper library retry` to retry the entire sync queue.
 
 ## Connect an agent
 
-Start the default Streamable HTTP server.
+This local example uses the default unauthenticated server. For authentication, go directly to [Bearer token setup](#bearer-token-setup).
 
 ```bash
 rag-paper serve
@@ -219,7 +261,7 @@ For bridged VMs, the host LAN address usually works. For NAT, use a host address
 
 When switching from MCPHub, stop its rag-paper subprocess or remove that entry first. From the same working directory, run `rag-paper serve --transport streamable-http --config ./config.yaml` and point clients at the direct `/mcp` URL. Stop the gateway separately if no longer needed. These controls cover rag-paper's own HTTP and SSE listeners. They do not secure MCPHub, stdio or outbound provider calls.
 
-Merge these fields into your existing `mcp` object and restart. **Loopback is the default.** Older configurations bound to a non-loopback address need an explicit remote mode to start HTTP.
+Merge these fields into your existing `mcp` object and restart. **Loopback is the default.** Listeners bound to a non-loopback address need an explicit remote mode to start HTTP.
 
 ```yaml
 mcp:
@@ -267,48 +309,237 @@ mcp:
 ```
 
 - Object rules default to no downloads and no edits. The longest matching prefix wins without merging. Duplicate networks fail startup. Global switches cap every grant.
-- **Legacy strings** like `- 192.168.1.35` inherit both global permissions, enabled by default. Use `- ip: 192.168.1.35` for read-only access. Restart the server and reconnect clients after changes.
+- **String entries** like `- 192.168.1.35` inherit both global permissions, enabled by default. Use `- ip: 192.168.1.35` for read-only access. Restart the server and reconnect clients after changes.
 - The server checks the TCP peer and ignores forwarded headers. Host must match the direct service address and port. Origin must be same-origin when present. Proxies and tunnels change the observed peer, so enforce access at their entry point too. IP rules cannot distinguish local processes. See [MCP transport security](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) and [Uvicorn proxy settings](https://uvicorn.dev/settings/).
 
 ### Bearer token setup
 
-[Load the token](#load-the-token-on-the-server-and-clients) · [HTTPS certificates](#https-certificates) · [Codex](#codex) · [Claude Code](#claude-code) · [DeepSeek Harness Desktop](#deepseek-harness-desktop)
+**Windows server and Codex in WSL2?** Follow the [Windows server](#server) and [WSL2 client](#client) steps, then [Codex](#codex). If the server already requires a token, start with Client.
 
-**Generate once and give every authorized client the same value.** Choose one command for a trusted terminal. [Python secrets](https://docs.python.org/3/library/secrets.html#secrets.token_urlsafe) generates a token from 32 random bytes. The result is visible on screen. Save it directly in a password manager, away from recordings, logs and chat. Use secure sharing to transfer it to WSL2 or other VMs.
+[Multiple clients](#multiple-clients) · [Optional persistence](#optional-persistence) · [HTTPS certificates](#https-certificates)
 
-| Platform | Generate a new token once or during rotation |
-| --- | --- |
-| Windows PowerShell with the project virtual environment active | `python -c "import secrets; print(secrets.token_urlsafe(32))"` |
-| Linux / WSL2 | `python3 -c "import secrets; print(secrets.token_urlsafe(32))"` |
-| macOS | `python3 -c "import secrets; print(secrets.token_urlsafe(32))"` |
+These examples use Streamable HTTP. Use `http://127.0.0.1:8765/mcp` only on trusted loopback. For direct connections from WSL2 NAT, VMs or LAN devices, first configure [the address and allowlist](#windows-server-with-wsl2-or-a-vm) and [HTTPS](#https-certificates). Replace every example URL with the actual `https://SERVER_IP:8765/mcp`. Stdio and local `rag-paper index` need no token.
 
-#### Load the token on the server and clients
+#### Server
 
-In each terminal that launches the server or an agent, run the command for its platform. Paste **the same token** at the hidden prompt without the `Bearer ` prefix. This keeps the value out of shell history.
-
-**Windows PowerShell**
-
-```powershell
-$secret = Read-Host 'rag-paper token' -AsSecureString
-$env:RAG_PAPER_MCP_TOKEN = [System.Net.NetworkCredential]::new('', $secret).Password
-Remove-Variable secret
-```
-
-**Linux / WSL2 / macOS** (Bash, Zsh)
-
-```bash
-RAG_PAPER_MCP_TOKEN="$(python3 -c 'import getpass; print(getpass.getpass("rag-paper token: "))')"
-export RAG_PAPER_MCP_TOKEN
-```
-
-**Server** — Merge this field into your existing `mcp` section. Use the variable name. Keep the token itself out of YAML, URLs and Git. The default `null` disables authentication. Once configured, a missing or empty value, spaces or characters outside printable ASCII prevent HTTP startup.
+**1. Configure once.** Stop the old server. In the existing `mcp` section of `config.yaml`, replace `bearer_token_env: null` with the variable name below. Keep the other settings and use a single `mcp` section.
 
 ```yaml
 mcp:
   bearer_token_env: RAG_PAPER_MCP_TOKEN
 ```
 
-Run `rag-paper serve --transport streamable-http --config ./config.yaml` in the prepared server shell. For HTTPS, complete the next section first. Shell variables apply to the current process and future children. Inject secrets separately for Windows services, systemd, launchd, IDEs and desktop launchers. To rotate, update the server and every client, restart the server and reconnect.
+**2. Choose the server platform.** Run from the project root using the `.venv` created in Quick start. Run the first block only at initial setup or rotation. [Python secrets](https://docs.python.org/3/library/secrets.html#secrets.token_urlsafe) prints the token on screen. Save it in a password manager. Skip generation if you already have one.
+
+**3. Run the second block at each start.** Paste the saved token at the hidden prompt without the `Bearer ` prefix. HTTP startup fails for a missing or empty token, spaces or characters outside printable ASCII. Look for `Authentication  Bearer` and keep the terminal open.
+
+##### Server Windows PowerShell
+
+```powershell
+.\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+```powershell
+& {
+  $secret = Read-Host 'rag-paper token' -AsSecureString
+  $env:RAG_PAPER_MCP_TOKEN = [System.Net.NetworkCredential]::new('', $secret).Password
+  Remove-Variable secret
+  .\.venv\Scripts\python.exe -m rag_paper.cli serve --transport streamable-http --config ./config.yaml
+}
+```
+
+##### Server Linux WSL2 Bash
+
+```bash
+./.venv/bin/python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+```bash
+{
+  read -rsp 'rag-paper token: ' RAG_PAPER_MCP_TOKEN
+  printf '\n'
+  export RAG_PAPER_MCP_TOKEN
+  ./.venv/bin/python -m rag_paper.cli serve --transport streamable-http --config ./config.yaml
+}
+```
+
+##### Server macOS Zsh
+
+```zsh
+./.venv/bin/python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+```zsh
+{
+  read -rs 'RAG_PAPER_MCP_TOKEN?rag-paper token: '
+  printf '\n'
+  export RAG_PAPER_MCP_TOKEN
+  ./.venv/bin/python -m rag_paper.cli serve --transport streamable-http --config ./config.yaml
+}
+```
+
+#### Client
+
+Open a terminal on the agent’s system. Windows and WSL2 have separate environments. **Use the same saved server token for every client. Generate it only on the server.**
+
+Run the first block for your platform without a token. Expect `401 Unauthorized` from the authentication check. If unreachable, check [networking and certificates](#https-certificates). Run the second block and paste the raw token at the prompt. Use the same shell for [Codex](#codex), [Claude Code](#claude-code) or [DeepSeek Harness Desktop](#deepseek-harness-desktop).
+
+##### Client Windows PowerShell
+
+```powershell
+curl.exe -i --max-time 5 http://127.0.0.1:8765/mcp
+```
+
+```powershell
+& {
+  $secret = Read-Host 'rag-paper token' -AsSecureString
+  $env:RAG_PAPER_MCP_TOKEN = [System.Net.NetworkCredential]::new('', $secret).Password
+  Remove-Variable secret
+}
+```
+
+##### Client Linux WSL2 Bash
+
+```bash
+curl -i --max-time 5 http://127.0.0.1:8765/mcp
+```
+
+```bash
+{
+  read -rsp 'rag-paper token: ' RAG_PAPER_MCP_TOKEN
+  printf '\n'
+  export RAG_PAPER_MCP_TOKEN
+}
+```
+
+##### Client macOS Zsh
+
+```zsh
+curl -i --max-time 5 http://127.0.0.1:8765/mcp
+```
+
+```zsh
+{
+  read -rs 'RAG_PAPER_MCP_TOKEN?rag-paper token: '
+  printf '\n'
+  export RAG_PAPER_MCP_TOKEN
+}
+```
+
+#### Codex
+
+Use these commands on Windows, Linux / WSL2 or macOS. Register once. If the server already exists, check its URL and variable name with `codex mcp get rag-paper`.
+
+```bash
+codex mcp add rag-paper --url http://127.0.0.1:8765/mcp --bearer-token-env-var RAG_PAPER_MCP_TOKEN
+codex mcp get rag-paper
+codex mcp list
+```
+
+Start or restart Codex from the shell with the variable set.
+
+```bash
+codex
+```
+
+Check `/mcp`, then verify actual access with the request below. Registration stores the variable name. Load the token again in a fresh shell. [Codex MCP](https://developers.openai.com/codex/mcp/)
+
+> Call rag-paper’s `service_info` and `get_index_status`. Report PDF and edit permissions and the latest indexing result.
+
+##### Codex daemon missing the token
+
+If your shell has the token but Codex reports `Environment variable RAG_PAPER_MCP_TOKEN for MCP server 'rag-paper' is not set`, the shared Codex daemon may have started before you set the variable. Reopening the CLI can reuse that process. After rotation, the daemon may still use the old token and receive `401`.
+
+Exit Codex and run the following command in the **client shell where you loaded the token**. If rag-paper runs on Windows and Codex runs in WSL2, use the WSL2 shell.
+
+```bash
+codex --no-daemon
+```
+
+To resume your latest session, use `codex --no-daemon resume --last` instead. Check `/mcp` and call `service_info`. If this works, you can keep using this mode without registering MCP again or restarting rag-paper.
+
+To return to normal startup, wait for other Codex tasks to finish, then restart the **Codex daemon** from the shell with the token set. Restarting can interrupt other sessions.
+
+```bash
+codex app-server daemon restart
+codex
+```
+
+Check `/mcp` again. If only [`--no-daemon`](https://developers.openai.com/codex/cli/reference/) works, keep using it and check whether the daemon receives the variable at startup. Keep the token out of diagnostic output.
+
+#### Claude Code
+
+Run in the target project using PowerShell, Bash or Zsh. Keep the single quotes so `.mcp.json` stores only the variable reference.
+
+```bash
+claude mcp add --transport http --scope project rag-paper http://127.0.0.1:8765/mcp --header 'Authorization: Bearer ${RAG_PAPER_MCP_TOKEN}'
+claude mcp get rag-paper
+claude
+```
+
+Approve the project server at launch and check `/mcp` and `service_info`. [Claude Code MCP](https://code.claude.com/docs/en/mcp#environment-variable-expansion-in-mcpjson)
+
+#### DeepSeek Harness Desktop
+
+Use the official DSH Cordis overlay. Save this as `rag-paper.cordis.yml` and verify it in Web mode with the desktop installation’s `dsh` command.
+
+```yaml
+- insert:
+    - id: mcp-rag-paper
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: rag-paper
+        transport: streamable-http
+        url: http://127.0.0.1:8765/mcp
+        expandTemplates: true
+        headers:
+          Authorization: 'Bearer ${credential:RAG_PAPER_MCP_TOKEN}'
+```
+
+```bash
+dsh --version
+dsh web --patch ./rag-paper.cordis.yml
+```
+
+Stop the Web instance after testing. Merge the entry into `$DSH_HOME/cordis.patch.yml` for Desktop (all profiles), preserving existing entries. Make the environment variable or local credential available to the desktop process, quit fully, reopen Desktop and check `mcp__rag-paper__service_info`. GUI launches may not inherit terminal exports. [DSH MCP](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-client/README.md) · [Cordis](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/mcp-memory.md)
+
+#### Multiple clients
+
+**One server reads one shared token.** Load it once per shell, even if you launch several clients there. Set it separately on each device. If Codex in WSL2 already connects, securely share the saved token with the new Mac, then follow the macOS Client and Claude Code steps. No server restart is needed if the listener and IP rules already admit that device.
+
+- **Different IPs and permissions.** In the [per-IP YAML example](#per-ip-permissions), `.35` can download PDFs, `.36` can edit and other admitted addresses can only read text. A valid token cannot override a denied source. Restart the server after changing the listener or allowlist.
+- **Same IP or shared NAT.** The server sees the TCP peer and cannot distinguish Codex from Claude Code at the same IP. It cannot issue or revoke individual tokens or assign rights by token. Do not combine several tokens in one variable.
+- **Revocation or exposure.** Generate a replacement, update the server environment and restart. Give the new value only to remaining clients and reconnect them. No registration change is needed if the variable name and URL stay the same. For independent credentials and revocation, use a gateway with per-client authentication and restrict direct backend access.
+
+#### Optional persistence
+
+The variable applies to the current shell and its children. Prefer a password manager. For persistence, choose an option below after loading the token. Both store plaintext locally that other programs under the same account can read. Keep it out of projects, Git, chat and URLs.
+
+##### Windows user environment
+
+```powershell
+[Environment]::SetEnvironmentVariable('RAG_PAPER_MCP_TOKEN', $env:RAG_PAPER_MCP_TOKEN, 'User')
+```
+
+Open a fresh PowerShell, then run the server launch command or start the client directly. Check the launch account and environment for Windows services and desktop apps. [PowerShell](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_environment_variables)
+
+##### Linux / WSL2 / macOS private file
+
+```bash
+(
+  umask 077
+  mkdir -p "$HOME/.config/rag-paper" &&
+  chmod 700 "$HOME/.config/rag-paper" &&
+  printf '%s\n' "${RAG_PAPER_MCP_TOKEN:?Load the token first}" > "$HOME/.config/rag-paper/token" &&
+  chmod 600 "$HOME/.config/rag-paper/token"
+)
+```
+
+In each new shell that needs access, run this line before launching the server or client. Configure systemd, launchd and GUI launchers separately.
+
+```bash
+export RAG_PAPER_MCP_TOKEN="$(cat "$HOME/.config/rag-paper/token")"
+```
 
 ### HTTPS certificates
 
@@ -366,74 +597,10 @@ curl --cacert rootCA.pem --max-time 5 -i https://192.168.1.20:8765/mcp
 | Timeout or connection refused | Running service, bind address, port, VM route and firewall |
 | Certificate verification fails | Issuer, chain, expiry and IP SAN. Keep verification enabled |
 | Agent receives `401` | Same token on both sides and environment inherited at launch |
+| Codex reports a missing token variable or still receives `401` after rotation | [Test without the shared Codex daemon](#codex-daemon-missing-the-token) |
 | `403` / `421` | Check source IP and Origin for `403`, Host, port and listener address for `421` |
 
-### Connect MCP clients
-
-These examples use local HTTP with token authentication. Across machines, replace every sample URL with the actual HTTPS endpoint, e.g. `https://172.28.96.1:8765/mcp`. If tokens are disabled, use the unauthenticated configuration at the start of this guide.
-
-#### Codex
-
-```bash
-codex mcp add rag-paper --url http://127.0.0.1:8765/mcp --bearer-token-env-var RAG_PAPER_MCP_TOKEN
-codex mcp get rag-paper
-```
-
-Start Codex from that shell and check `/mcp`. [Codex MCP](https://developers.openai.com/codex/mcp/)
-
-#### Claude Code
-
-Use Bash or Zsh for this command. In Windows PowerShell, you can edit the project’s `.mcp.json` directly to avoid shell quoting differences.
-
-```bash
-claude mcp add-json --scope project rag-paper '{"type":"http","url":"http://127.0.0.1:8765/mcp","headers":{"Authorization":"Bearer ${RAG_PAPER_MCP_TOKEN}"}}'
-claude mcp get rag-paper
-```
-
-Keep the outer single quotes so the project’s `.mcp.json` stores a variable reference. Approve the project server in Claude Code and check `/mcp`. [Claude Code MCP](https://code.claude.com/docs/en/mcp#environment-variable-expansion-in-mcpjson)
-
-<details>
-<summary>Windows or manual configuration · .mcp.json</summary>
-
-Merge with the existing `mcpServers` entries and keep the variable reference.
-
-```json
-{
-  "mcpServers": {
-    "rag-paper": {
-      "type": "http",
-      "url": "http://127.0.0.1:8765/mcp",
-      "headers": {"Authorization": "Bearer ${RAG_PAPER_MCP_TOKEN}"}
-    }
-  }
-}
-```
-
-</details>
-
-#### DeepSeek Harness Desktop
-
-Use the official DSH Cordis overlay. Save this as `rag-paper.cordis.yml` and verify it in Web mode with the desktop installation’s `dsh` command.
-
-```yaml
-- insert:
-    - id: mcp-rag-paper
-      name: '@deepseek-ai/dsh-mcp-client'
-      config:
-        serverName: rag-paper
-        transport: streamable-http
-        url: http://127.0.0.1:8765/mcp
-        expandTemplates: true
-        headers:
-          Authorization: 'Bearer ${credential:RAG_PAPER_MCP_TOKEN}'
-```
-
-```bash
-dsh --version
-dsh web --patch "$PWD/rag-paper.cordis.yml"
-```
-
-Stop the Web instance after testing. Merge the entry into `$DSH_HOME/cordis.patch.yml` for Desktop (all profiles), preserving existing entries. Make the environment variable or local credential available to the desktop process, quit fully, reopen Desktop and check `mcp__rag-paper__service_info`. GUI launches may not inherit terminal exports. [DSH MCP](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-client/README.md) · [Cordis](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/mcp-memory.md)
+### MCP tools and examples
 
 <details>
 <summary>All 28 MCP tools and an example edit</summary>
@@ -503,7 +670,7 @@ Run `rag-paper init-config` to generate defaults. Values below follow field orde
 | `chroma` | `persist_dir`<br>`collection` | `D/chroma_db`<br>`papers` | Vector storage directory and collection. The SQLite catalog shares the directory |
 | `indexing` | `chunk_size`<br>`chunk_overlap` | `1200`<br>`180` | Target chunk size and overlap in tokens |
 | `indexing` | `max_files`<br>`assume_yes` | `null`<br>`false` | File cap per run, null for unlimited. Automatic confirmation also affects deletion |
-| `indexing` | `metadata_path` | `D/paper_metadata.json` | Legacy paper metadata JSON path |
+| `indexing` | `metadata_path` | `D/paper_metadata.json` | Paper metadata JSON path |
 | `indexing` | `failed_path`<br>`status_path` | `D/logs/index_failed.jsonl`<br>`D/logs/index_status.json` | Import failures and status history |
 
 </details>
@@ -532,7 +699,7 @@ Run `rag-paper init-config` to generate defaults. Values below follow field orde
 | Group | Fields | Defaults | Purpose |
 | --- | --- | --- | --- |
 | `metadata_enrichment` | `enabled`<br>`timing` | `true`<br>`per_file` | Enabled by default. Choose per_file, after_index or manual. Disable to stop external metadata lookups |
-| `metadata_enrichment` | `providers`<br>`provider` | `[crossref, openalex]`<br>`crossref` | Query in providers order. Legacy provider sets priority only when providers is absent |
+| `metadata_enrichment` | `providers`<br>`provider` | `[crossref, openalex]`<br>`crossref` | Query in providers order. The singular provider field sets priority only when providers is absent |
 | `metadata_enrichment` | `base_url`<br>`openalex_base_url` | `https://api.crossref.org`<br>`https://api.openalex.org` | Crossref and OpenAlex endpoints |
 | `metadata_enrichment` | `user_agent`<br>`mailto`<br>`openalex_email` | `see template`<br>`''`<br>`''` | Request identity and contact addresses. Replace the sample email. OpenAlex prefers its own address |
 | `metadata_enrichment` | `timeout_seconds`<br>`requests_per_second`<br>`max_query_chars` | `20`<br>`1.0`<br>`300` | Timeout in seconds, requests per second and title query length limit |
@@ -554,8 +721,38 @@ Run `rag-paper init-config` to generate defaults. Values below follow field orde
 | `citation_graph` | `path`<br>`mermaid_path`<br>`include_external_nodes` | `see template`<br>`D/citation_graph/citation_graph.md`<br>`true` | JSON and Mermaid paths and whether to include external nodes |
 | `display` | `datetime_timezone`<br>`datetime_format` | `local`<br>`''` | local, UTC or IANA time zone. Use strftime formatting or leave empty for the locale |
 | `logging` | `level`<br>`json`<br>`stats_path` | `INFO`<br>`true`<br>`D/logs/retrieval_stats.jsonl` | Log level, JSON output and retrieval statistics path. Statistics may contain queries |
+| `logging` | `timezone`<br>`server_path` | `null`<br>`D/logs/server.jsonl` | Log timezone and server log path |
+| `logging` | `max_bytes`<br>`backup_count` | `10485760`<br>`5` | Rotation size in bytes and number of backups |
 
 </details>
+
+### Server logs
+
+Edit these fields under the existing `logging` key and restart the server. The timezone inherits `display.datetime_timezone` (process local time by default). Set `local`, `UTC` or an IANA zone explicitly to override it. Console and file logs use RFC 3339 timestamps such as `2026-12-20T23:05:24.689+08:00`.
+
+```yaml
+logging:
+  timezone: Asia/Shanghai
+  server_path: ./rag_paper_data/logs/server.jsonl
+  max_bytes: 10485760
+  backup_count: 5
+```
+
+The server writes UTF-8 JSONL events for startup and shutdown, HTTP status, MCP tool names and durations, imports and errors. It rotates at 10 MiB and keeps five backups by default. The `json` flag only affects the console. The file retains INFO events even at console level WARNING. Logs may contain client IPs, filenames and error details. Retrieval statistics go to `stats_path` separately. Redact sensitive data before sharing.
+
+Follow the default log file
+
+**Windows PowerShell**
+
+```powershell
+Get-Content -LiteralPath .\rag_paper_data\logs\server.jsonl -Encoding UTF8 -Tail 30 -Wait
+```
+
+**Linux / macOS**
+
+```bash
+tail -n 30 -F ./rag_paper_data/logs/server.jsonl
+```
 
 ## CLI reference
 
