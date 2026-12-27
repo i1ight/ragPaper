@@ -4,10 +4,10 @@
 
 **Search your PDFs and Zotero library from the terminal. Give Codex and Claude Code access to the same papers, citations and metadata.**
 
-[简体中文](README.zh-CN.md) · [Quick start](#quick-start) · [Live imports](#live-imports) · [Catalog maintenance](#catalog-quality-and-batch-reparsing) · [Connect an agent](#connect-an-agent) · [CLI reference](#cli-reference)
+[简体中文](README.zh-CN.md) · [Quick start](#quick-start) · [Live imports](#live-imports) · [Catalog maintenance](#catalog-quality-and-batch-reparsing) · [Connect an agent](#connect-an-agent) · [Server logs](#server-logs) · [CLI reference](#cli-reference)
 
 <p>
-  <a href="pyproject.toml"><kbd>v1.0.1</kbd></a> &nbsp;
+  <a href="pyproject.toml"><kbd>v1.0.2</kbd></a> &nbsp;
   <a href="LICENSE"><kbd>MIT License</kbd></a> &nbsp;
   <a href="pyproject.toml"><kbd>Python 3.10+</kbd></a> &nbsp;
   <kbd>SQLite + Chroma</kbd> &nbsp; <kbd>MCP</kbd>
@@ -313,6 +313,10 @@ mcp:
 - The server checks the TCP peer and ignores forwarded headers. Host must match the direct service address and port. Origin must be same-origin when present. Proxies and tunnels change the observed peer, so enforce access at their entry point too. IP rules cannot distinguish local processes. See [MCP transport security](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) and [Uvicorn proxy settings](https://uvicorn.dev/settings/).
 
 ### Bearer token setup
+
+**Tokens are optional by default.** Run `rag-paper serve` on the default loopback address with `mcp.bearer_token_env: null` to start without authentication. When a variable name is configured, a missing or invalid token prevents HTTP and SSE startup to avoid silently disabling authentication.
+
+For a single trusted local session, `rag-paper serve --no-bearer` overrides the token setting. This flag works only with HTTP or SSE in `loopback` mode. The startup banner shows `Bearer off` or `Bearer on`. Other local processes can access an unauthenticated service.
 
 **Windows server and Codex in WSL2?** Follow the [Windows server](#server) and [WSL2 client](#client) steps, then [Codex](#codex). If the server already requires a token, start with Client.
 
@@ -720,7 +724,7 @@ Run `rag-paper init-config` to generate defaults. Values below follow field orde
 | `dedup` | `report_path` | `D/logs/duplicate_papers.json` | Duplicate report |
 | `citation_graph` | `path`<br>`mermaid_path`<br>`include_external_nodes` | `see template`<br>`D/citation_graph/citation_graph.md`<br>`true` | JSON and Mermaid paths and whether to include external nodes |
 | `display` | `datetime_timezone`<br>`datetime_format` | `local`<br>`''` | local, UTC or IANA time zone. Use strftime formatting or leave empty for the locale |
-| `logging` | `level`<br>`json`<br>`stats_path` | `INFO`<br>`true`<br>`D/logs/retrieval_stats.jsonl` | Log level, JSON output and retrieval statistics path. Statistics may contain queries |
+| `logging` | `level`<br>`json`<br>`stats_path` | `INFO`<br>`true`<br>`D/logs/retrieval_stats.jsonl` | Console level, JSON logs for non-serve commands and retrieval statistics path. Statistics may contain queries |
 | `logging` | `timezone`<br>`server_path` | `null`<br>`D/logs/server.jsonl` | Log timezone and server log path |
 | `logging` | `max_bytes`<br>`backup_count` | `10485760`<br>`5` | Rotation size in bytes and number of backups |
 
@@ -732,13 +736,52 @@ Edit these fields under the existing `logging` key and restart the server. The t
 
 ```yaml
 logging:
+  level: INFO
   timezone: Asia/Shanghai
   server_path: ./rag_paper_data/logs/server.jsonl
   max_bytes: 10485760
   backup_count: 5
 ```
 
-The server writes UTF-8 JSONL events for startup and shutdown, HTTP status, MCP tool names and durations, imports and errors. It rotates at 10 MiB and keeps five backups by default. The `json` flag only affects the console. The file retains INFO events even at console level WARNING. Logs may contain client IPs, filenames and error details. Retrieval statistics go to `stats_path` separately. Redact sensitive data before sharing.
+The `serve` startup table shows the endpoint, access policy, models, library directories and log destination. During operation, the console shows short messages. The UTF-8 JSONL file retains error types and reasons without stack traces.
+
+On Windows, a `WinError 10054` reset in `_ProactorBasePipeTransport._call_connection_lost` during connection teardown is logged once as `asyncio.connection_reset`. By default it appears only in the file. Run `rag-paper serve --debug` for a single session or set `logging.level` to `DEBUG` and restart to see this callback traceback in the terminal. Other request errors still show summaries. Debug output may include local paths.
+
+<details>
+<summary>Sample local startup panel, console output and file record (abridged)</summary>
+
+```text
+rag-paper  v1.0.2  /  MCP Service
+╭────────────────┬────────────────────────────────────╮
+│ Transport      │ streamable-http                    │
+│ Endpoint       │ http://127.0.0.1:8765/mcp          │
+│ IP policy      │ loopback                           │
+│ Authentication │ Bearer off                         │
+│ Local imports  │ rag-paper index (same OS account)  │
+├────────────────┼────────────────────────────────────┤
+│ Log level      │ INFO                               │
+│ Server log     │ ./rag_paper_data/logs/server.jsonl │
+╰────────────────┴────────────────────────────────────╯
+2026-12-27T11:08:41.122+08:00 INFO    Ready for connections
+2026-12-27T11:08:41.208+08:00 INFO    list_papers completed in 0 ms
+```
+
+Search `server.jsonl` for `asyncio.connection_reset`. This example shows the key fields.
+
+```json
+{"level":"error","logger":"asyncio","event":"asyncio.connection_reset","winerror":10054}
+```
+
+</details>
+
+`logging.json` controls the log format of other CLI commands. Files rotate at 10 MiB with five backups by default. Files retain INFO events at console levels WARNING and ERROR. Logs may contain IPs, filenames and error summaries. Retrieval statistics go to `stats_path` separately. Redact sensitive details before sharing.
+
+| `logging.level` | Events shown, including higher levels |
+| --- | --- |
+| `DEBUG` | Successful HTTP requests, session deletions and skipped files |
+| `INFO` (default) | Startup, shutdown, tool timings, import summaries and closed SSE streams |
+| `WARNING` | HTTP 4xx, tool failures and recoverable problems |
+| `ERROR` | HTTP 5xx and service errors |
 
 Follow the default log file
 
@@ -758,6 +801,9 @@ tail -n 30 -F ./rag_paper_data/logs/server.jsonl
 
 | Task | Command |
 | --- | --- |
+| Start the server / debug one session | `rag-paper serve` / `rag-paper serve --debug` |
+| Disable token checks for one session (loopback HTTP or SSE only) | `rag-paper serve --no-bearer` |
+| Disable reranking for one session | `rag-paper serve --no-rerank` |
 | Incremental scan / new files only / retry failed files | `rag-paper index` / `rag-paper index --only-new` / `rag-paper index --retry-failed` |
 | Import one PDF | `rag-paper index --file "papers/1706.03762.pdf"` |
 | Search by tag and year | `rag-paper search "multi-head attention" --tag "Local" --year 2017` |

@@ -8,11 +8,13 @@ from typing import Any, Literal, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import click
+import yaml
 from rich import box
 from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
+from rag_paper import __version__
 from rag_paper.admin_jobs import submit
 from rag_paper.citation_graph import CitationGraphSummary
 from rag_paper.config import AppConfig, load_config, write_default_config
@@ -31,7 +33,7 @@ from rag_paper.inspection import (
     IndexedPaperSummary,
     IndexedLibrarySummary,
 )
-from rag_paper.logging import configure_logging
+from rag_paper.logging import configure_logging, concise
 from rag_paper.mcp_server import run_mcp_server
 from rag_paper.progress import index_display
 from rag_paper.network import AccessPolicy
@@ -502,6 +504,44 @@ def enrich_metadata_command(
         )
 
 
+def _service_table(config: AppConfig) -> Table:
+    mcp = config.mcp
+    table = Table(
+        title=f"[bold cyan]rag-paper[/]  v{__version__}  /  MCP Service",
+        title_justify="left",
+        box=box.ROUNDED,
+        border_style="cyan",
+        show_header=False,
+        padding=(0, 1),
+    )
+    table.add_column(style="bold", no_wrap=True)
+    table.add_column(overflow="fold")
+    table.add_row("Transport", mcp.transport)
+    if mcp.endpoint_url:
+        table.add_row("Endpoint", Text(mcp.endpoint_url, style="bold cyan"))
+        table.add_row("IP policy", mcp.access_mode)
+        table.add_row(
+            "Authentication",
+            Text("Bearer on", style="green")
+            if mcp.bearer_token_env
+            else Text("Bearer off", style="yellow"),
+        )
+    table.add_row("Local imports", "rag-paper index (same OS account)")
+    table.add_section()
+    provider = config.embedding.provider
+    model = config.ollama.model if provider == "ollama" else config.embedding.openai.model
+    table.add_row("Embedding", Text(f"{provider} / {model}"))
+    table.add_row("Reranker", Text(config.reranker.model if config.reranker.enabled else "off"))
+    table.add_row("Collection", Text(config.chroma.collection))
+    for root in config.paper_dirs:
+        table.add_row("Paper root", Text(str(root)))
+    table.add_row("Chroma dir", Text(str(config.chroma_dir)))
+    table.add_section()
+    table.add_row("Log level", Text(config.logging.level.upper()))
+    table.add_row("Server log", Text(str(Path(config.logging.server_path).expanduser().resolve())))
+    return table
+
+
 @cli.command("serve")
 @config_option
 @click.option(
@@ -515,46 +555,44 @@ def enrich_metadata_command(
     is_flag=True,
     help="Disable the reranker for this run (it is on by default).",
 )
-def serve(config_path: str | None, transport: str | None, no_rerank: bool) -> None:
-    """Start the MCP knowledge retrieval service."""
-    config = load_app_config(config_path)
-    if transport is not None:
-        config.mcp.transport = cast(McpTransport, transport)
-    if no_rerank:
-        config.reranker.enabled = False
-
-    service_console = Console(stderr=config.mcp.transport == "stdio")
-    table = Table(title="MCP Service")
-    table.add_column("Item")
-    table.add_column("Value")
-    table.add_row("Name", "rag-paper")
-    table.add_row("Local imports", "rag-paper index (same OS account)")
-    table.add_row("Transport", config.mcp.transport)
-    table.add_row("Server log", Text(str(Path(config.logging.server_path).expanduser().resolve())))
-    if config.mcp.endpoint_url is not None:
-        try:
-            AccessPolicy(config.mcp)
-        except ValueError as exc:
-            raise click.ClickException(str(exc)) from exc
-        table.add_row("Endpoint", Text(config.mcp.endpoint_url))
-        table.add_row("IP policy", config.mcp.access_mode)
-        table.add_row("Authentication", "Bearer" if config.mcp.bearer_token_env else "None")
-        if config.mcp.access_mode != "loopback":
-            if not config.mcp.bearer_token_env:
-                service_console.print("[yellow]No authentication. IP rules alone govern access.[/]")
-            if not config.mcp.tls_certfile:
-                service_console.print(
-                    "[yellow]Plain HTTP. Use TLS or an encrypted tunnel for remote access.[/]"
-                )
-    table.add_row("Embedding", f"{config.embedding.provider}:{config.ollama.model}")
-    table.add_row("Reranker", "on" if config.reranker.enabled else "off")
-    for paper_dir in config.paper_dirs:
-        table.add_row("Paper root", str(paper_dir))
-    table.add_section()
-    table.add_row("Chroma dir", Text(str(config.chroma_dir)))
-    table.add_row("Collection", config.chroma.collection)
-    service_console.print(table)
-    run_mcp_server(config)
+@click.option(
+    "--no-bearer", is_flag=True, help="Disable Bearer authentication for this loopback-only run."
+)
+@click.option(
+    "--debug",
+    is_flag=True,
+    help="Show debug logs for this run, including Windows connection-reset tracebacks.",
+)
+def serve(
+    config_path: str | None, transport: str | None, no_rerank: bool, no_bearer: bool, debug: bool
+) -> None:
+    """Start MCP. Bearer authentication is optional and disabled by default."""
+    try:
+        config = load_app_config(config_path)
+        if transport is not None:
+            config.mcp.transport = cast(McpTransport, transport)
+        if no_rerank:
+            config.reranker.enabled = False
+        mcp = config.mcp
+        if no_bearer:
+            if mcp.access_mode != "loopback" or mcp.transport == "stdio":
+                raise click.UsageError("--no-bearer requires loopback HTTP or SSE")
+            mcp.bearer_token_env = None
+        if mcp.endpoint_url:
+            AccessPolicy(mcp)
+        if debug:
+            config.logging.level = "DEBUG"
+        Console(stderr=True).print(_service_table(config))
+        run_mcp_server(config)
+    except KeyboardInterrupt:
+        # Uvicorn re-raises SIGINT after its graceful shutdown.
+        return
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        location = f" at line {mark.line + 1}" if mark else ""
+        raise click.ClickException(f"Invalid YAML configuration{location}") from None
+    except (ValueError, OSError) as exc:
+        raise click.ClickException(concise(exc)) from None
 
 
 @cli.command("search")

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rag-paper"
-version = "1.0.1"
+version = "1.0.2"
 description = "Local paper vectorization and MCP retrieval service for Codex CLI and Claude Code."
 readme = "README.md"
 classifiers = ["Development Status :: 5 - Production/Stable"]

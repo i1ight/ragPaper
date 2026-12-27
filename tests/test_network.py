@@ -446,3 +446,71 @@ def test_ipv6_and_ipv4_grants_across_transports(tmp_path):
                     assert (await client.post(path)).status_code == 403
 
     asyncio.run(check())
+
+
+def test_optional_bearer_cli(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("TEST_RAG_OPTIONAL", raising=False)
+    runner = CliRunner()
+    calls = []
+    monkeypatch.setattr(
+        "rag_paper.cli.run_mcp_server", lambda cfg: calls.append(cfg.mcp.bearer_token_env)
+    )
+    assert "Bearer off" in runner.invoke(cli, ["serve"]).output
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("mcp:\n  bearer_token_env: TEST_RAG_OPTIONAL\n")
+    failure = runner.invoke(cli, ["serve"])
+    assert (
+        failure.exit_code
+        and "TEST_RAG_OPTIONAL is empty or unset" in failure.output
+        and "add --no-bearer." in failure.output
+        and "[redacted]" not in failure.output
+        and "Traceback" not in failure.output
+    )
+    assert "Bearer off" in runner.invoke(cli, ["serve", "--no-bearer"]).output
+    monkeypatch.setenv("TEST_RAG_OPTIONAL", "my-test-secret")
+    ok = runner.invoke(cli, ["serve"])
+    assert "Bearer on" in ok.output and "my-test-secret" not in ok.output
+    cfg.write_text("mcp:\n  access_mode: lan\n  bearer_token_env: TEST_RAG_OPTIONAL\n")
+    assert runner.invoke(cli, ["serve", "--no-bearer"]).exit_code != 0
+    monkeypatch.setenv("TEST_RAG_OPTIONAL", "invalid secret")
+    invalid = runner.invoke(cli, ["serve"])
+    assert invalid.exit_code and "printable ASCII" in invalid.output
+    assert "invalid secret" not in invalid.output and "--no-bearer" not in invalid.output
+    assert calls == [None, None, "TEST_RAG_OPTIONAL"]
+
+
+def test_serve_interrupt_and_bad_yaml(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    def interrupt(cfg):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("rag_paper.cli.run_mcp_server", interrupt)
+    runner = CliRunner()
+    stopped = runner.invoke(cli, ["serve"])
+    assert stopped.exit_code == 0 and "Aborted!" not in stopped.output
+    (tmp_path / "config.yaml").write_text("mcp: [")
+    failed = runner.invoke(cli, ["serve"])
+    assert failed.exit_code and "Invalid YAML" in failed.output and "Traceback" not in failed.output
+
+
+def test_serve_panel_and_debug_are_per_run(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    calls = []
+    monkeypatch.setattr("rag_paper.cli.run_mcp_server", lambda cfg: calls.append(cfg.logging.level))
+    runner = CliRunner()
+    for flags in (["--debug"], []):
+        result = runner.invoke(cli, ["serve", *flags])
+        assert result.exit_code == 0 and "MCP Service" in result.output
+        for key in (
+            "Endpoint",
+            "Authentication",
+            "Paper root",
+            "Embedding",
+            "Chroma dir",
+            "Server log",
+            "Log level",
+        ):
+            assert key in result.output
+    assert calls == ["DEBUG", "INFO"]

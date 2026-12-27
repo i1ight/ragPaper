@@ -79,7 +79,15 @@ class AccessPolicy:
         if config.bearer_token_env:
             value = os.environ.get(config.bearer_token_env, "")
             if not value or not value.isascii() or not value.isprintable() or " " in value:
-                raise ValueError("The configured MCP bearer token is missing or invalid")
+                name = config.bearer_token_env
+                message = (
+                    f"{name} is empty or unset. Set it to your access token."
+                    if not value
+                    else f"{name} must contain only printable ASCII characters without spaces."
+                )
+                if self.mode == "loopback":
+                    message += " To disable authentication for this local session, add --no-bearer."
+                raise ValueError(message)
             self._token = value.encode("ascii")
 
     def permissions(self, peer: str) -> Permissions | None:

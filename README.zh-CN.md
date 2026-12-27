@@ -4,10 +4,10 @@
 
 **把本地 PDF 和 Zotero 藏书变成 Codex、Claude Code 可以检索和维护的论文库。**
 
-[English](README.md) · [快速开始](#快速开始) · [热更新](#热更新) · [文库维护](#文库质量检查与批量重解析) · [接入-agent](#接入-agent) · [命令速查](#命令速查)
+[English](README.md) · [快速开始](#快速开始) · [热更新](#热更新) · [文库维护](#文库质量检查与批量重解析) · [接入-agent](#接入-agent) · [服务端日志](#服务端日志) · [命令速查](#命令速查)
 
 <p>
-  <a href="pyproject.toml"><kbd>v1.0.1</kbd></a> &nbsp;
+  <a href="pyproject.toml"><kbd>v1.0.2</kbd></a> &nbsp;
   <a href="LICENSE"><kbd>MIT License</kbd></a> &nbsp;
   <a href="pyproject.toml"><kbd>Python 3.10+</kbd></a> &nbsp;
   <kbd>SQLite + Chroma</kbd> &nbsp; <kbd>MCP</kbd>
@@ -313,6 +313,10 @@ mcp:
 - 服务按 TCP 对端地址检查来源，忽略代理转发头。Host 必须匹配实际服务地址和端口，Origin 如存在须同源。反向代理或隧道会改变服务看到的对端地址，需要在入口另行限制访问。IP 白名单不能隔离同机进程。参阅 [MCP 传输安全建议](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) 和 [Uvicorn 代理配置](https://uvicorn.dev/settings/)。
 
 ### Bearer Token
+
+**默认不需要令牌。** 使用默认回环地址时，直接执行 `rag-paper serve` 即可。配置中的 `mcp.bearer_token_env: null` 表示关闭令牌校验。如果配置了环境变量名，令牌缺失或无效会阻止 HTTP 和 SSE 启动，避免意外关闭认证。
+
+仅在可信本机临时关闭认证时使用 `rag-paper serve --no-bearer`。此参数仅限 `loopback` 模式下的 HTTP 和 SSE，仅本次启动生效。启动界面会显示 `Bearer off` 或 `Bearer on`。同机其他进程也可访问未启用认证的服务。
 
 **Windows 运行 rag-paper，WSL2 运行 Codex？** 依次完成 [Server](#server) 的 [Windows 步骤](#server-windows-powershell)、[Client](#client) 的 [WSL2 步骤](#client-linux-wsl2-bash)和 [Codex](#codex) 注册。已有启用令牌的服务时直接从 Client 开始。
 
@@ -720,7 +724,7 @@ curl --cacert rootCA.pem --max-time 5 -i https://192.168.1.20:8765/mcp
 | `dedup` | `report_path` | `D/logs/duplicate_papers.json` | 重复论文报告 |
 | `citation_graph` | `path`<br>`mermaid_path`<br>`include_external_nodes` | `见示例`<br>`D/citation_graph/citation_graph.md`<br>`true` | JSON 和 Mermaid 导出位置，是否包含库外节点 |
 | `display` | `datetime_timezone`<br>`datetime_format` | `local`<br>`''` | 支持 local、UTC 或 IANA 时区。时间格式使用 strftime，留空跟随系统 |
-| `logging` | `level`<br>`json`<br>`stats_path` | `INFO`<br>`true`<br>`D/logs/retrieval_stats.jsonl` | 日志级别、JSON 输出和检索统计路径。统计可能包含查询内容 |
+| `logging` | `level`<br>`json`<br>`stats_path` | `INFO`<br>`true`<br>`D/logs/retrieval_stats.jsonl` | 终端日志级别、非 serve 命令的 JSON 日志和检索统计路径。统计可能包含查询内容 |
 | `logging` | `timezone`<br>`server_path` | `null`<br>`D/logs/server.jsonl` | 日志时区和服务日志路径 |
 | `logging` | `max_bytes`<br>`backup_count` | `10485760`<br>`5` | 轮转大小（字节）与保留的备份数 |
 
@@ -732,13 +736,52 @@ curl --cacert rootCA.pem --max-time 5 -i https://192.168.1.20:8765/mcp
 
 ```yaml
 logging:
+  level: INFO
   timezone: Asia/Shanghai
   server_path: ./rag_paper_data/logs/server.jsonl
   max_bytes: 10485760
   backup_count: 5
 ```
 
-服务端始终用 UTF-8 JSONL 记录启停、HTTP 请求状态、MCP 工具名称与耗时、导入和异常。默认每 10 MiB 轮转，保留 5 份备份。`json` 只控制控制台格式。将控制台级别调到 WARNING 时，文件仍保留 INFO。日志可能含客户端 IP、文件名和错误详情，检索统计另存于 `stats_path`，分享前请脱敏。
+`serve` 启动时显示服务地址、访问策略、模型、文库路径和日志位置。运行期间，终端显示简短消息，日志文件使用 UTF-8 JSONL，保留异常类型和原因，省略调用栈。
+
+Windows 在关闭连接时可能触发 `_ProactorBasePipeTransport._call_connection_lost` 的 `WinError 10054`。默认仅在日志文件记录一条 `asyncio.connection_reset` 错误。使用 `rag-paper serve --debug` 可在本次运行中查看这类回调的完整堆栈，或将 `logging.level` 设为 `DEBUG` 后重启。其他请求错误仍显示摘要。调试输出可能包含本地路径，分享前请脱敏。
+
+<details>
+<summary>查看本地启动面板、终端输出与落盘记录示例（节选）</summary>
+
+```text
+rag-paper  v1.0.2  /  MCP Service
+╭────────────────┬────────────────────────────────────╮
+│ Transport      │ streamable-http                    │
+│ Endpoint       │ http://127.0.0.1:8765/mcp          │
+│ IP policy      │ loopback                           │
+│ Authentication │ Bearer off                         │
+│ Local imports  │ rag-paper index (same OS account)  │
+├────────────────┼────────────────────────────────────┤
+│ Log level      │ INFO                               │
+│ Server log     │ ./rag_paper_data/logs/server.jsonl │
+╰────────────────┴────────────────────────────────────╯
+2026-12-27T11:08:41.122+08:00 INFO    Ready for connections
+2026-12-27T11:08:41.208+08:00 INFO    list_papers completed in 0 ms
+```
+
+在 `server.jsonl` 中搜索 `asyncio.connection_reset`。以下示例只保留关键字段。
+
+```json
+{"level":"error","logger":"asyncio","event":"asyncio.connection_reset","winerror":10054}
+```
+
+</details>
+
+`logging.json` 只控制其他 CLI 命令的日志格式。默认每 10 MiB 轮转，保留 5 份备份。将终端设为 WARNING 或 ERROR 时，文件仍保留 INFO。日志可能含 IP、文件名和错误摘要，检索统计另存于 `stats_path`，分享前请脱敏。
+
+| `logging.level` | 显示内容（含更高级别） |
+| --- | --- |
+| `DEBUG` | 成功的 HTTP 请求、会话关闭请求、索引跳过等细节 |
+| `INFO`（默认） | 服务启停、工具调用与耗时、导入汇总、已关闭的 SSE 流 |
+| `WARNING` | HTTP 4xx、工具调用失败、可恢复异常 |
+| `ERROR` | HTTP 5xx、服务异常 |
 
 按默认路径实时查看日志
 
@@ -758,6 +801,9 @@ tail -n 30 -F ./rag_paper_data/logs/server.jsonl
 
 | 操作 | 命令 |
 | --- | --- |
+| 启动服务 / 仅本次启用调试 | `rag-paper serve` / `rag-paper serve --debug` |
+| 仅本次关闭令牌验证（限回环 HTTP 或 SSE） | `rag-paper serve --no-bearer` |
+| 仅本次关闭重排 | `rag-paper serve --no-rerank` |
 | 增量扫描 / 仅新增 / 重试失败文件 | `rag-paper index` / `rag-paper index --only-new` / `rag-paper index --retry-failed` |
 | 单篇导入 | `rag-paper index --file "papers/1706.03762.pdf"` |
 | 按标签和年份搜索 | `rag-paper search "multi-head attention" --tag "Local" --year 2017` |
